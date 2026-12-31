@@ -1,18 +1,23 @@
 import hashlib
 import hmac
 import json
+import os
 import re
 import threading
 import time
+from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import parse_qs, urljoin, urlparse
+from zoneinfo import ZoneInfo
 
 import requests
 import urllib3
 from bs4 import BeautifulSoup
-from flask import Flask, jsonify, redirect, request
+from flask import Flask, abort, jsonify, redirect, request
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+TR_TZ = ZoneInfo("Europe/Istanbul")
 
 app = Flask(__name__)
 
@@ -32,6 +37,8 @@ HEADERS = {
 }
 
 RECTV_CFG = {
+    "id": "rectv",
+    "name": "RecTV",
     "bases": [
         "https://a.psrectv80.xyz",
         "https://m.prectv72.lol",
@@ -45,15 +52,49 @@ RECTV_CFG = {
     "k2": "c3c5bd17-e37b-4b94-a944-8a3688a30452",
     "f5": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "max_pages": 15,
-    "cache_ttl_sec": 3600,
-    "url_cache_ttl_sec": 1800,
+    "output_dir": "rec",
+    "refresh_hour": 3,           # Türkiye saati 03:00
+    "refresh_minute": 0,
+    "url_cache_ttl_sec": 1800,   # rectv:// yoksa 30 dakika
 }
+
+BEIN_SLOTS: list[tuple[str, list[str]]] = [
+    ("bs1", ["bein sports 1", "beın sports 1", "bein sport 1", "beın sport 1", "bs1"]),
+    ("bs2", ["bein sports 2", "beın sports 2", "bein sport 2", "beın sport 2", "bs2"]),
+    ("bs3", ["bein sports 3", "beın sports 3", "bein sport 3", "beın sport 3", "bs3"]),
+    ("bs4", ["bein sports 4", "beın sports 4", "bein sport 4", "beın sport 4", "bs4"]),
+    ("bs5", ["bein sports 5", "beın sports 5", "bein sport 5", "beın sport 5", "bs5"]),
+    ("bsmax1", ["bein sports max 1", "beın sports max 1", "bein max 1", "beın max 1", "bsmax1", "bs max 1"]),
+    ("bsmax2", ["bein sports max 2", "beın sports max 2", "bein max 2", "beın max 2", "bsmax2", "bs max 2"]),
+]
 
 _LOCK = threading.Lock()
 _URL_CACHE: dict[str, tuple[float, str]] = {}
-_RECTV_CACHE: dict[str, list[str]] = {}
-_RECTV_EXPIRES_AT: float = 0.0
-_RECTV_BASE: str | None = None
+_STREAM_MAP: dict[str, list[str]] = {}
+_NEXT_REFRESH_AT: datetime | None = None
+_LAST_SYNC_BASE: str | None = None
+_LAST_EXPORTED: int = 0
+
+
+def now_tr() -> datetime:
+    return datetime.now(TR_TZ)
+
+
+def next_0300_tr(now: datetime | None = None) -> datetime:
+    current = (now or now_tr()).astimezone(TR_TZ)
+    target = current.replace(
+        hour=RECTV_CFG["refresh_hour"],
+        minute=RECTV_CFG["refresh_minute"],
+        second=0,
+        microsecond=0,
+    )
+    if current >= target:
+        target += timedelta(days=1)
+    return target
+
+
+def next_0300_ts(now: datetime | None = None) -> float:
+    return next_0300_tr(now).timestamp()
 
 
 def norm_tr(text: str) -> str:
@@ -63,6 +104,23 @@ def norm_tr(text: str) -> str:
 
 def clean_url(raw: str) -> str:
     return raw.strip().rstrip("\\,;)\"'")
+
+
+def sanitize_filename(name: str) -> str:
+    cleaned = re.sub(r'[\\/*?:"<>|]+', "_", name).strip()
+    cleaned = re.sub(r"\s+", "_", cleaned)
+    return cleaned or "kanal"
+
+
+def has_rectv_scheme(url: str) -> bool:
+    return url.strip().lower().startswith(("rectv://", "rectv:"))
+
+
+def get_output_dir() -> str:
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    out_dir = os.path.join(base_dir, RECTV_CFG["output_dir"])
+    os.makedirs(out_dir, exist_ok=True)
+    return out_dir
 
 
 def normalize_tokens(channel_hint: str) -> list[str]:
@@ -117,7 +175,19 @@ def extract_src_m3u8(html: str, base_url: str) -> list[str]:
     return list(dict.fromkeys(found))
 
 
-# --- RecTV yardımcı fonksiyonları (yalnızca /redirect fallback & /rectv/refresh) ---
+def set_url_cache(cache_key: str, m3u8_url: str, use_0300_ttl: bool) -> float:
+    now_dt = now_tr()
+    expires_at = (
+        next_0300_ts(now_dt)
+        if use_0300_ttl
+        else now_dt.timestamp() + RECTV_CFG["url_cache_ttl_sec"]
+    )
+    with _LOCK:
+        _URL_CACHE[cache_key] = (expires_at, m3u8_url)
+    return expires_at
+
+
+# --- RecTV imzalı API & cache yardımcıları ---
 def _hmac_sha256_hex(key_str: str, msg: str) -> str:
     return hmac.new(key_str.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()
 
@@ -168,92 +238,262 @@ def _rectv_signed_get(base: str, path: str) -> tuple[int, str]:
     return st, txt
 
 
-def sync_rectv_cache(force: bool = False) -> dict[str, list[str]]:
-    global _RECTV_CACHE, _RECTV_EXPIRES_AT, _RECTV_BASE
-    now = time.time()
-    if not force and _RECTV_CACHE and now < _RECTV_EXPIRES_AT:
-        return _RECTV_CACHE
+def _rectv_signed_json(base: str, path: str) -> Any:
+    try:
+        st, txt = _rectv_signed_get(base, path)
+        if st == 200:
+            return json.loads(txt)
+    except Exception:
+        pass
+    return None
+
+
+def _pick_rectv_base() -> str | None:
+    probe_path = f"/api/channel/by/filtres/0/0/0/{RECTV_CFG['k1']}/{RECTV_CFG['k2']}/"
+    for base in RECTV_CFG["bases"]:
+        data = _rectv_signed_json(base, probe_path)
+        if isinstance(data, list) and data:
+            return base
+    return None
+
+
+def _get_valid_urls(item: dict[str, Any]) -> list[str]:
+    out: list[str] = []
+    srcs = item.get("sources") or []
+    if not isinstance(srcs, list):
+        return out
+    for src in srcs:
+        if isinstance(src, dict) and src.get("url"):
+            u = str(src["url"]).strip()
+            if u:
+                out.append(u)
+    return out
+
+
+def _find_bein_haber_domain(rows: list[dict[str, Any]]) -> str | None:
+    for item in rows:
+        title_n = norm_tr(str(item.get("title") or ""))
+        urls = _get_valid_urls(item)
+        if urls and ("bein haber" in title_n or "bein sports haber" in title_n):
+            p = urlparse(urls[0])
+            if p.scheme and p.netloc:
+                return f"{p.scheme}://{p.netloc}"
+    for item in rows:
+        for u in _get_valid_urls(item):
+            if re.search(r"/hls/bs(max)?[1-5]/index\.m3u8", u, re.IGNORECASE):
+                p = urlparse(u)
+                if p.scheme and p.netloc:
+                    return f"{p.scheme}://{p.netloc}"
+    return None
+
+
+def _match_bein_slot(title: str) -> str | None:
+    t = norm_tr(title)
+    for slot, patterns in BEIN_SLOTS:
+        for pat in patterns:
+            if re.search(rf"(?<![a-z0-9]){re.escape(pat)}(?![a-z0-9])", t):
+                return slot
+    return None
+
+
+def _fetch_all_rectv_channels(base: str) -> list[dict[str, Any]]:
+    all_rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for page in range(RECTV_CFG["max_pages"]):
+        path = f"/api/channel/by/filtres/0/0/{page}/{RECTV_CFG['k1']}/{RECTV_CFG['k2']}/"
+        rows = _rectv_signed_json(base, path)
+        if not isinstance(rows, list) or not rows:
+            break
+        added = 0
+        for r in rows:
+            if not isinstance(r, dict) or not r.get("title"):
+                continue
+            title = str(r["title"]).strip()
+            sig = "|".join(_get_valid_urls(r))
+            key = f"{norm_tr(title)}||{sig}"
+            if key not in seen:
+                seen.add(key)
+                all_rows.append(r)
+                added += 1
+        if added == 0:
+            break
+    return all_rows
+
+
+def _load_stream_map_from_disk() -> dict[str, list[str]]:
+    out_dir = get_output_dir()
+    loaded: dict[str, list[str]] = {}
+    for fname in os.listdir(out_dir):
+        if not fname.endswith(".m3u8"):
+            continue
+        safe_name = fname[:-5]
+        fpath = os.path.join(out_dir, fname)
+        urls: list[str] = []
+        try:
+            with open(fpath, "r", encoding="utf-8") as f:
+                for line in f:
+                    s = line.strip()
+                    if s and not s.startswith("#"):
+                        urls.append(s)
+        except Exception:
+            continue
+        if urls:
+            loaded[safe_name] = urls
+    return loaded
+
+
+def sync_rectv_channels(force: bool = False) -> tuple[str, int]:
+    global _NEXT_REFRESH_AT, _LAST_SYNC_BASE, _LAST_EXPORTED, _STREAM_MAP
+    now = now_tr()
+
+    if not force and _STREAM_MAP and _NEXT_REFRESH_AT and now < _NEXT_REFRESH_AT:
+        return _LAST_SYNC_BASE or "cache", _LAST_EXPORTED
 
     with _LOCK:
-        now = time.time()
-        if not force and _RECTV_CACHE and now < _RECTV_EXPIRES_AT:
-            return _RECTV_CACHE
+        now = now_tr()
+        if not force and _STREAM_MAP and _NEXT_REFRESH_AT and now < _NEXT_REFRESH_AT:
+            return _LAST_SYNC_BASE or "cache", _LAST_EXPORTED
 
-        active_base: str | None = None
-        rows: list[dict[str, Any]] = []
-        probe_path = f"/api/channel/by/filtres/0/0/0/{RECTV_CFG['k1']}/{RECTV_CFG['k2']}/"
-
-        for base in RECTV_CFG["bases"]:
-            st, txt = _rectv_signed_get(base, probe_path)
-            if st == 200:
-                try:
-                    parsed = json.loads(txt)
-                    if isinstance(parsed, list) and parsed:
-                        active_base = base
-                        rows.extend(x for x in parsed if isinstance(x, dict))
-                        break
-                except Exception:
-                    continue
-
+        active_base = _pick_rectv_base()
         if not active_base:
-            return _RECTV_CACHE
+            raise RuntimeError("Hiçbir RecTV base adresinden kanal listesi alınamadı.")
 
-        for page in range(1, RECTV_CFG["max_pages"]):
-            path = f"/api/channel/by/filtres/0/0/{page}/{RECTV_CFG['k1']}/{RECTV_CFG['k2']}/"
-            st, txt = _rectv_signed_get(active_base, path)
-            if st != 200:
-                break
-            try:
-                page_rows = json.loads(txt)
-            except Exception:
-                break
-            if not isinstance(page_rows, list) or not page_rows:
-                break
-            rows.extend(x for x in page_rows if isinstance(x, dict))
+        channels = _fetch_all_rectv_channels(active_base)
+        if not channels:
+            raise RuntimeError(f"{active_base} üzerinde RecTV kanalı bulunamadı.")
 
+        out_dir = get_output_dir()
+        bein_domain = _find_bein_haber_domain(channels)
         new_map: dict[str, list[str]] = {}
-        for item in rows:
-            title = str(item.get("title") or "").strip()
-            srcs = item.get("sources") or []
-            if not title or not isinstance(srcs, list):
-                continue
-            urls = [
-                str(s.get("url") or "").strip()
-                for s in srcs
-                if isinstance(s, dict) and s.get("url")
-            ]
-            if urls:
-                key = re.sub(r"[^a-z0-9]+", "-", norm_tr(title)).strip("-")
-                new_map[key] = urls
+        exported = 0
 
-        if new_map:
-            _RECTV_CACHE = new_map
-            _RECTV_BASE = active_base
-            _RECTV_EXPIRES_AT = now + RECTV_CFG["cache_ttl_sec"]
-        return _RECTV_CACHE
+        for item in channels:
+            title = str(item.get("title") or "").strip()
+            if not title:
+                continue
+            target_urls = _get_valid_urls(item)
+            if not target_urls:
+                slot = _match_bein_slot(title)
+                if slot and bein_domain:
+                    gen_url = f"{bein_domain}/hls/{slot}/index.m3u8"
+                    try:
+                        st, _ = _rectv_http_get(gen_url, timeout=5)
+                        if st == 200:
+                            target_urls.append(gen_url)
+                    except Exception:
+                        pass
+            if not target_urls:
+                continue
+
+            safe_name = sanitize_filename(title)
+            fpath = os.path.join(out_dir, f"{safe_name}.m3u8")
+            lines = ["#EXTM3U", "#EXT-X-VERSION:3"]
+            for u in target_urls:
+                lines.append("#EXT-X-STREAM-INF:BANDWIDTH=8000000")
+                lines.append(u)
+                exported += 1
+            with open(fpath, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+            new_map[safe_name] = target_urls
+
+        _STREAM_MAP = new_map
+        _LAST_SYNC_BASE = active_base
+        _LAST_EXPORTED = exported
+        _NEXT_REFRESH_AT = next_0300_tr(now)
+        return active_base, exported
 
 
 def resolve_rectv_channel(hint: str) -> str | None:
-    cache = sync_rectv_cache(force=False)
-    if not cache:
+    try:
+        sync_rectv_channels(force=False)
+    except Exception:
+        if not _STREAM_MAP:
+            disk = _load_stream_map_from_disk()
+            if disk:
+                with _LOCK:
+                    _STREAM_MAP.update(disk)
+
+    if not _STREAM_MAP:
         return None
-    slug = re.sub(r"-\d+$", "", norm_tr(hint))
-    slug = re.sub(r"[^a-z0-9]+", "-", slug).strip("-")
-    if slug in cache:
-        return cache[slug][0]
+
+    slug = sanitize_filename(re.sub(r"-\d+$", "", hint.strip()))
+    if slug in _STREAM_MAP:
+        return _STREAM_MAP[slug][0]
+
     tokens = normalize_tokens(hint)
-    for k, urls in cache.items():
-        if any(len(t) >= 3 and t in k for t in tokens):
+    for key, urls in _STREAM_MAP.items():
+        key_n = norm_tr(key)
+        if any(len(t) >= 3 and t in key_n for t in tokens):
             return urls[0]
     return None
 
 
 def is_rectv_url(url: str) -> bool:
-    u = url.lower()
-    if u.startswith(("rectv://", "rectv:")):
+    if has_rectv_scheme(url):
         return True
     host = urlparse(url).netloc.lower()
     return any(h in host for h in ("rectv", "prectv"))
+
+
+def _background_0300_loop() -> None:
+    global _NEXT_REFRESH_AT
+    disk_map = _load_stream_map_from_disk()
+    if disk_map and not _STREAM_MAP:
+        with _LOCK:
+            _STREAM_MAP.update(disk_map)
+            if _NEXT_REFRESH_AT is None:
+                _NEXT_REFRESH_AT = next_0300_tr()
+
+    if not _STREAM_MAP:
+        try:
+            sync_rectv_channels(force=True)
+        except Exception:
+            pass
+
+    while True:
+        target = next_0300_tr()
+        time.sleep(max(1.0, (target - now_tr()).total_seconds()))
+        try:
+            sync_rectv_channels(force=True)
+        except Exception:
+            time.sleep(300)
+
+
+@app.route("/rec", methods=["GET", "HEAD"])
+def rec_index():
+    try:
+        sync_rectv_channels(force=False)
+    except Exception:
+        pass
+    items = {k: f"/rec/{k}.m3u8" for k in sorted(_STREAM_MAP.keys())}
+    return jsonify({
+        "count": len(items),
+        "now_tr": now_tr().isoformat(),
+        "next_refresh_at_tr": _NEXT_REFRESH_AT.isoformat() if _NEXT_REFRESH_AT else None,
+        "channels": items,
+    })
+
+
+@app.route("/rec/<name>.m3u8", methods=["GET", "HEAD"])
+def rec_redirect(name: str):
+    try:
+        sync_rectv_channels(force=False)
+    except Exception:
+        pass
+
+    safe_name = sanitize_filename(name)
+    urls = _STREAM_MAP.get(safe_name)
+    if not urls:
+        abort(404)
+
+    idx_raw = request.args.get("idx", "0")
+    target_url = urls[0]
+    if idx_raw.isdigit():
+        idx = int(idx_raw)
+        if 0 <= idx < len(urls):
+            target_url = urls[idx]
+
+    return redirect(target_url, code=302)
 
 
 @app.route("/redirect")
@@ -266,31 +506,42 @@ def redirect_channel():
     if not target_url:
         return jsonify({"error": "url parametresi gerekli"}), 400
 
+    is_rectv_scheme = has_rectv_scheme(target_url)
+    use_0300_ttl = is_rectv_scheme or is_rectv_url(target_url)
+
     parsed = urlparse(target_url)
     qs = parse_qs(parsed.query)
     channel_hint = channel_override or (qs.get("channel", [""])[0])
     tokens = normalize_tokens(channel_hint)
 
-    cache_key = f"{target_url}||{norm_tr(channel_hint)}"
-    now_ts = time.time()
+    cache_key = f"{'rectv' if is_rectv_scheme else 'url'}||{target_url}||{norm_tr(channel_hint)}"
+    now_ts = now_tr().timestamp()
+
     if not force:
         with _LOCK:
             cached = _URL_CACHE.get(cache_key)
             if cached and now_ts < cached[0]:
                 if debug:
-                    return jsonify({"source": "cache", "selected": cached[1]})
+                    return jsonify({
+                        "source": "cache_0300_tr" if use_0300_ttl else "cache_30m",
+                        "selected": cached[1],
+                        "ttl_remaining_sec": int(cached[0] - now_ts),
+                    })
                 return redirect(cached[1], code=302)
 
-    # Doğrudan rectv:// şeması verildiyse RecTV cache'inden çöz
-    if target_url.lower().startswith(("rectv://", "rectv:")):
+    # rectv:// şeması -> RecTV cache'inden çöz ve 03:00 TR'ye kadar tut
+    if is_rectv_scheme:
         hint = target_url.split(":", 1)[-1].lstrip("/") or channel_hint
         rec_url = resolve_rectv_channel(hint)
         if not rec_url:
             return jsonify({"error": "RecTV kanal eşleşmesi bulunamadı", "hint": hint}), 404
-        with _LOCK:
-            _URL_CACHE[cache_key] = (now_ts + RECTV_CFG["url_cache_ttl_sec"], rec_url)
+        exp = set_url_cache(cache_key, rec_url, use_0300_ttl=True)
         if debug:
-            return jsonify({"source": "rectv_scheme", "selected": rec_url})
+            return jsonify({
+                "source": "rectv_scheme",
+                "selected": rec_url,
+                "expires_at_tr": datetime.fromtimestamp(exp, TR_TZ).isoformat(),
+            })
         return redirect(rec_url, code=302)
 
     try:
@@ -299,6 +550,7 @@ def redirect_channel():
         if is_rectv_url(target_url):
             rec_url = resolve_rectv_channel(channel_hint or target_url)
             if rec_url:
+                set_url_cache(cache_key, rec_url, use_0300_ttl=True)
                 return redirect(rec_url, code=302)
         return jsonify({"error": f"İçerik alınamadı: {e}"}), 502
 
@@ -311,10 +563,14 @@ def redirect_channel():
             reverse=True,
         )
         best = ranked_src[0]
-        with _LOCK:
-            _URL_CACHE[cache_key] = (now_ts + RECTV_CFG["url_cache_ttl_sec"], best)
+        exp = set_url_cache(cache_key, best, use_0300_ttl=use_0300_ttl)
         if debug:
-            return jsonify({"source": "src", "selected": best, "candidates": ranked_src})
+            return jsonify({
+                "source": "src",
+                "selected": best,
+                "expires_at_tr": datetime.fromtimestamp(exp, TR_TZ).isoformat(),
+                "candidates": ranked_src,
+            })
         return redirect(best, code=302)
 
     # 2. Bulunamazsa ana M3U8_RE + alt sayfa taraması
@@ -366,19 +622,26 @@ def redirect_channel():
             reverse=True,
         )
         best = ranked[0]
-        with _LOCK:
-            _URL_CACHE[cache_key] = (now_ts + RECTV_CFG["url_cache_ttl_sec"], best)
+        exp = set_url_cache(cache_key, best, use_0300_ttl=use_0300_ttl)
         if debug:
-            return jsonify({"source": "regex_fallback", "selected": best, "ranked": ranked})
+            return jsonify({
+                "source": "regex_fallback",
+                "selected": best,
+                "expires_at_tr": datetime.fromtimestamp(exp, TR_TZ).isoformat(),
+                "ranked": ranked,
+            })
         return redirect(best, code=302)
 
     # 3. Son fallback: RecTV cache'inden kanal eşleştir
     rec_url = resolve_rectv_channel(channel_hint or target_url)
     if rec_url:
-        with _LOCK:
-            _URL_CACHE[cache_key] = (now_ts + RECTV_CFG["url_cache_ttl_sec"], rec_url)
+        exp = set_url_cache(cache_key, rec_url, use_0300_ttl=True)
         if debug:
-            return jsonify({"source": "rectv_fallback", "selected": rec_url})
+            return jsonify({
+                "source": "rectv_fallback",
+                "selected": rec_url,
+                "expires_at_tr": datetime.fromtimestamp(exp, TR_TZ).isoformat(),
+            })
         return redirect(rec_url, code=302)
 
     return jsonify({"error": "M3U8 bulunamadı", "tokens": tokens}), 404
@@ -386,11 +649,18 @@ def redirect_channel():
 
 @app.route("/rectv/refresh", methods=["GET", "POST"])
 def rectv_refresh():
-    data = sync_rectv_cache(force=True)
     with _LOCK:
         _URL_CACHE.clear()
-    return jsonify({"ok": True, "base": _RECTV_BASE, "channels": len(data)})
+    base, exported = sync_rectv_channels(force=True)
+    return jsonify({
+        "ok": True,
+        "base": base,
+        "exported": exported,
+        "channels": len(_STREAM_MAP),
+        "next_refresh_at_tr": _NEXT_REFRESH_AT.isoformat() if _NEXT_REFRESH_AT else None,
+    })
 
 
 if __name__ == "__main__":
+    threading.Thread(target=_background_0300_loop, daemon=True).start()
     app.run(host="0.0.0.0", port=5000, debug=True, threaded=True)
