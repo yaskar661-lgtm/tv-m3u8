@@ -661,6 +661,41 @@ def rectv_refresh():
     })
 
 
+@app.route("/playlist", methods=["GET", "HEAD"])
+def playlist_proxy():
+    target_url = request.args.get("url", "").strip()
+    if not target_url:
+        return jsonify({"error": "url parametresi gerekli"}), 400
+
+    parsed = urlparse(target_url)
+    origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else ""
+    headers = {
+        **HEADERS,
+        **({"Referer": origin + "/", "Origin": origin} if origin else {}),
+    }
+
+    try:
+        content = fetch_html(target_url, referer=origin + "/" if origin else None)
+    except requests.RequestException as e:
+        return jsonify({"error": f"İçerik alınamadı: {e}"}), 502
+
+    if "#EXTINF" in content:
+        body = content
+    else:
+        match = M3U8_RE.search(content.replace(r"\/", "/"))
+        if match:
+            m3u8_url = clean_url(match.group(0))
+            body = f"#EXTM3U\n#EXTINF:-1,Stream\n{m3u8_url}\n"
+        else:
+            body = "#EXTM3U\n"
+
+    return app.response_class(
+        response=body,
+        status=200,
+        mimetype="application/vnd.apple.mpegurl",
+        headers={"Content-Type": "application/vnd.apple.mpegurl; charset=utf-8"},
+    )
+
 if __name__ == "__main__":
     threading.Thread(target=_background_0300_loop, daemon=True).start()
     app.run(host="0.0.0.0", port=5000, debug=True, threaded=True)
