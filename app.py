@@ -70,6 +70,7 @@ BEIN_SLOTS: list[tuple[str, list[str]]] = [
 ]
 
 _LOCK = threading.Lock()
+_WAKE_EVENT = threading.Event()
 _URL_CACHE: dict[str, tuple[float, str]] = {}
 _STREAM_MAP: dict[str, list[str]] = {}
 _NEXT_REFRESH_AT: datetime | None = None
@@ -489,7 +490,7 @@ def is_rectv_url(url: str) -> bool:
 
 
 def _background_rectv_loop() -> None:
-    """Lazy load olmadan açılışta ve expires timestamp'e göre arka planda yeniler."""
+    """Açılışta bir kez senkron dener, sonra expires zamanına göre otomatik günceller."""
     global _RECTV_EXPIRES_TS, _NEXT_REFRESH_AT
     disk_map = _load_stream_map_from_disk()
     if disk_map and not _STREAM_MAP:
@@ -500,23 +501,31 @@ def _background_rectv_loop() -> None:
                 _RECTV_EXPIRES_TS = exp_ts
                 _NEXT_REFRESH_AT = datetime.fromtimestamp(exp_ts, TR_TZ)
 
-    while True:
-        try:
-            sync_rectv_channels(force=False)
-        except Exception:
-            if not _RECTV_EXPIRES_TS:
-                _RECTV_EXPIRES_TS = now_tr().timestamp() + 300
-                _NEXT_REFRESH_AT = datetime.fromtimestamp(_RECTV_EXPIRES_TS, TR_TZ)
+    try:
+        base, exported = sync_rectv_channels(force=True)
+        print(f"[rectv-init] ok base={base} exported={exported} channels={len(_STREAM_MAP)}")
+    except Exception as e:
+        print(f"[rectv-init] err: {e}")
+        if not _RECTV_EXPIRES_TS:
+            _RECTV_EXPIRES_TS = now_tr().timestamp() + 300
+            _NEXT_REFRESH_AT = datetime.fromtimestamp(_RECTV_EXPIRES_TS, TR_TZ)
 
+    while True:
         now_ts = now_tr().timestamp()
         target_ts = _RECTV_EXPIRES_TS or next_0300_ts(now_tr())
         sleep_sec = max(5.0, (target_ts - 60.0) - now_ts)
-        time.sleep(sleep_sec)
+
+        _WAKE_EVENT.clear()
+        woken = _WAKE_EVENT.wait(timeout=sleep_sec)
+        if woken:
+            continue
 
         try:
-            sync_rectv_channels(force=True)
-        except Exception:
-            time.sleep(300)
+            base, exported = sync_rectv_channels(force=True)
+            print(f"[rectv-sync] ok base={base} exported={exported} channels={len(_STREAM_MAP)}")
+        except Exception as e:
+            print(f"[rectv-sync] err: {e}")
+            _WAKE_EVENT.wait(timeout=300)
 
 
 @app.route("/rec", methods=["GET", "HEAD"])
@@ -583,7 +592,6 @@ def redirect_channel():
                     })
                 return redirect(cached[1], code=302)
 
-    # rectv:// şeması -> lazy-load olmadan cache'ten çöz ve expires timestamp'e kadar tut
     if is_rectv_scheme:
         hint = target_url.split(":", 1)[-1].lstrip("/") or channel_hint
         rec_url = resolve_rectv_channel_cached(hint)
@@ -728,10 +736,7 @@ def playlist_proxy():
     except requests.RequestException as e:
         return jsonify({"error": f"İçerik alınamadı: {e}"}), 502
 
-    if "#EXTINF" in content:
-        body = content
-    else:
-        body = "#EXTM3U\n"
+    body = content if "#EXTINF" in content else "#EXTM3U\n"
 
     return app.response_class(
         response=body,
@@ -743,9 +748,10 @@ def playlist_proxy():
 
 @app.route("/rectv/refresh", methods=["GET", "POST"])
 def rectv_refresh():
+    base, exported = sync_rectv_channels(force=True)
     with _LOCK:
         _URL_CACHE.clear()
-    base, exported = sync_rectv_channels(force=True)
+    _WAKE_EVENT.set()
     return jsonify({
         "ok": True,
         "base": base,
@@ -756,6 +762,30 @@ def rectv_refresh():
     })
 
 
+@app.route("/status", methods=["GET"])
+def status_info():
+    now_ts = now_tr().timestamp()
+    with _LOCK:
+        active_urls = {
+            k: {
+                "expires_at_tr": datetime.fromtimestamp(v[0], TR_TZ).isoformat(),
+                "ttl_remaining_sec": max(0, int(v[0] - now_ts)),
+            }
+            for k, v in _URL_CACHE.items()
+            if now_ts < v[0]
+        }
+    return jsonify({
+        "now_tr": now_tr().isoformat(),
+        "rectv_base": _LAST_SYNC_BASE,
+        "rectv_channels": len(_STREAM_MAP),
+        "rectv_exported": _LAST_EXPORTED,
+        "rectv_expires_at_tr": datetime.fromtimestamp(_RECTV_EXPIRES_TS, TR_TZ).isoformat() if _RECTV_EXPIRES_TS else None,
+        "next_refresh_at_tr": _NEXT_REFRESH_AT.isoformat() if _NEXT_REFRESH_AT else None,
+        "active_url_cache_count": len(active_urls),
+        "active_url_cache": active_urls,
+    })
+
+
 if __name__ == "__main__":
     threading.Thread(target=_background_rectv_loop, daemon=True).start()
-    app.run(host="0.0.0.0", port=5000, debug=True, threaded=True)
+    app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)
