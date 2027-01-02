@@ -26,6 +26,11 @@ VIDEO_EXT_RE = re.compile(
     re.IGNORECASE,
 )
 
+M4V_OR_VIDEO_RE = re.compile(
+    r"(?:\.(?:m4v|mp4|ts|m4s|m4i|webm|mkv|avi|mov|flv|m2ts|mts|aac|m4a)(?:$|[?#&])|[-_]hls\.m4v)",
+    re.IGNORECASE,
+)
+
 M3U8_RE = re.compile(r"https?://[^\s\"'<>\\]+\.m3u8[^\s\"'<>\\]*", re.IGNORECASE)
 SRC_M3U8_RE = re.compile(
     r"""(?:src|data-src)\s*[:=]\s*["']?(https?://[^"'\s<>\\]+\.m3u8[^"'\s<>\\]*)""",
@@ -89,7 +94,7 @@ _LAST_EXPORTED: int = 0
 
 def _is_direct_video_stream(url: str, response_headers) -> bool:
     ctype = (response_headers.get("Content-Type") or "").lower()
-    if ctype.startswith("video/"):
+    if ctype.startswith("video/") or "application/octet-stream" in ctype or "video/mp4" in ctype or "video/x-m4v" in ctype:
         return True
     path = (urlparse(url).path or "").lower()
     return bool(VIDEO_EXT_RE.search(url) or VIDEO_EXT_RE.search(path))
