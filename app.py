@@ -1163,6 +1163,12 @@ def noproxy_getcontent_m3u8():
     if referer:
         hdrs["Origin"] = referer.rstrip("/")
 
+    m3u8_headers = {
+        "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Access-Control-Allow-Origin": "*",
+    }
+
     try:
         r = requests.get(
             raw_url,
@@ -1176,15 +1182,38 @@ def noproxy_getcontent_m3u8():
         return jsonify({"error": "kaynak manifest alinamadi", "detail": str(exc)}), 502
 
     base_url = r.url or raw_url
-    m3u8_headers = {
-        "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
-        "Cache-Control": "no-store",
-        "Access-Control-Allow-Origin": "*",
-    }
+    resp_headers = r.headers
+    resp_status = r.status_code
 
-    # 1) #EXTM3U olmadan once video formati kontrolu (.mp4, .ts, .m4v, video/* vb.)
-    if _is_direct_video_stream(base_url, r.headers) or _is_direct_video_stream(raw_url, r.headers):
-        r.close()
+    try:
+        if _is_direct_video_stream(base_url, resp_headers) or _is_direct_video_stream(raw_url, resp_headers):
+            body = (
+                "#EXTM3U\n"
+                "#EXT-X-VERSION:3\n"
+                "#EXT-X-STREAM-INF:BANDWIDTH=6000000\n"
+                f"{base_url}\n"
+            )
+            return app.response_class(
+                response=body,
+                status=200,
+                mimetype="application/vnd.apple.mpegurl",
+                headers=m3u8_headers,
+            )
+
+        raw_chunks = bytearray()
+        for part in r.iter_content(chunk_size=65536):
+            if not part:
+                continue
+            raw_chunks.extend(part)
+            if len(raw_chunks) > 2_000_000:
+                break
+
+        encoding = r.encoding or "utf-8"
+        try:
+            text = raw_chunks.decode(encoding, errors="replace")
+        except LookupError:
+            text = raw_chunks.decode("utf-8", errors="replace")
+    except Exception as exc:
         body = (
             "#EXTM3U\n"
             "#EXT-X-VERSION:3\n"
@@ -1195,21 +1224,8 @@ def noproxy_getcontent_m3u8():
             response=body,
             status=200,
             mimetype="application/vnd.apple.mpegurl",
-            headers=m3u8_headers,
+            headers={**m3u8_headers, "X-Fallback-Reason": type(exc).__name__},
         )
-
-    # 2) Video degilse manifest metnini oku (kucuk chunk siniriyla bellek koru)
-    try:
-        chunks = []
-        total = 0
-        for part in r.iter_content(chunk_size=65536, decode_unicode=True):
-            if not part:
-                continue
-            chunks.append(part)
-            total += len(part)
-            if total > 2_000_000:
-                break
-        text = "".join(chunks)
     finally:
         r.close()
 
@@ -1223,7 +1239,7 @@ def noproxy_getcontent_m3u8():
             if s.startswith("#"):
                 def _repl_uri(m):
                     q = m.group(1)
-                    joined_uri = urljoin(base_url, m.group(2))
+                    joined_uri = urljoin(base_url, m.group(2).strip())
                     if ".m3u8" in joined_uri.lower():
                         joined_uri = _wrap_noproxy_getcontent(joined_uri)
                     return f"URI={q}{joined_uri}{q}"
@@ -1236,9 +1252,8 @@ def noproxy_getcontent_m3u8():
                 else:
                     out_lines.append(joined_url)
         body = "\n".join(out_lines).strip() + "\n"
-        status_code = 200 if r.status_code == 200 else r.status_code
+        status_code = 200 if resp_status == 200 else resp_status
     else:
-        # #EXTM3U yok ve bilinen video uzantisi/MIME degilse: sarmasiz dogrudan base_url ile M3U8
         body = (
             "#EXTM3U\n"
             "#EXT-X-VERSION:3\n"
