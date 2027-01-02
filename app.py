@@ -21,6 +21,10 @@ TR_TZ = ZoneInfo("Europe/Istanbul")
 
 app = Flask(__name__)
 
+MEDIA_EXT_RE = re.compile(
+    r"\.(?:ts|mp4|mkv|m4v|m4i|m4s|webm|avi|mov|flv|m2ts|mts|mp3|aac|m4a|ogg|wav)(?:$|[?#&])",
+    re.IGNORECASE,
+)
 M4V_URL_RE = re.compile(r"\.m4v(?=$|[?#&])", re.IGNORECASE)
 VIDEO_URL_RE = re.compile(
     r"\.(?:m4v|mp4|ts|m4s|m4i|webm|mkv|avi|mov|flv|m2ts|mts|aac|m4a)(?:$|[?#&])",
@@ -88,6 +92,18 @@ _RECTV_EXPIRES_TS: float = 0.0
 _LAST_SYNC_BASE: str | None = None
 _LAST_EXPORTED: int = 0
 
+def _is_media_format(url: str, response_headers=None) -> bool:
+    if url:
+        parsed = urlparse(url)
+        path = (parsed.path or "").lower()
+        if MEDIA_EXT_RE.search(url) or MEDIA_EXT_RE.search(path):
+            return True
+    if response_headers:
+        ctype = (response_headers.get("Content-Type") or "").lower()
+        if ctype.startswith(("video/", "audio/")):
+            return True
+    return False
+    
 def _has_m4v_url(url: str) -> bool:
     if not url:
         return False
@@ -1218,70 +1234,13 @@ def noproxy_getcontent_m3u8():
     }
 
     try:
-        r = requests.get(
-            raw_url,
-            headers=hdrs,
-            timeout=6,
-            verify=False,
-            allow_redirects=True,
-            stream=True,
-        )
+        r = requests.get(raw_url, headers=hdrs, timeout=6, verify=False, allow_redirects=True)
     except requests.RequestException as exc:
         return jsonify({"error": "kaynak manifest alinamadi", "detail": str(exc)}), 502
 
     base_url = r.url or raw_url
-    resp_headers = r.headers
-    resp_status = r.status_code
-
-    # .m4v URL kontrolu (sadece bitis degil, tum URL/query icinde .m4v arar)
-    if resp_status in (200, 206) and (
-        _has_m4v_url(base_url)
-        or _has_m4v_url(raw_url)
-        or _is_direct_video_stream(base_url, resp_headers)
-    ):
-        r.close()
-        body = (
-            "#EXTM3U\n"
-            "#EXT-X-VERSION:3\n"
-            "#EXT-X-STREAM-INF:BANDWIDTH=6000000\n"
-            f"{base_url}\n"
-        )
-        return app.response_class(
-            response=body,
-            status=200,
-            mimetype="application/vnd.apple.mpegurl",
-            headers=m3u8_headers,
-        )
-
-    try:
-        raw_chunks = bytearray()
-        for part in r.iter_content(chunk_size=65536):
-            if not part:
-                continue
-            raw_chunks.extend(part)
-            if len(raw_chunks) > 2_000_000:
-                break
-
-        encoding = r.encoding or "utf-8"
-        try:
-            text = raw_chunks.decode(encoding, errors="replace")
-        except LookupError:
-            text = raw_chunks.decode("utf-8", errors="replace")
-    except Exception as exc:
-        body = (
-            "#EXTM3U\n"
-            "#EXT-X-VERSION:3\n"
-            "#EXT-X-STREAM-INF:BANDWIDTH=6000000\n"
-            f"{base_url}\n"
-        )
-        return app.response_class(
-            response=body,
-            status=200,
-            mimetype="application/vnd.apple.mpegurl",
-            headers={**m3u8_headers, "X-Fallback-Reason": type(exc).__name__},
-        )
-    finally:
-        r.close()
+    text = r.text or ""
+    status_code = 200 if r.status_code == 200 else r.status_code
 
     if "#EXTM3U" in text:
         out_lines: list[str] = []
@@ -1293,26 +1252,30 @@ def noproxy_getcontent_m3u8():
             if s.startswith("#"):
                 def _repl_uri(m):
                     q = m.group(1)
-                    joined_uri = urljoin(base_url, m.group(2).strip())
-                    if _is_direct_video_stream(joined_uri):
-                        return f"URI={q}{joined_uri}{q}"
+                    joined_uri = clean_url(urljoin(base_url, m.group(2).strip()))
                     return f"URI={q}{_wrap_noproxy_getcontent(joined_uri)}{q}"
 
                 out_lines.append(re.sub(r'URI=(["\'])([^"\']+)\1', _repl_uri, s))
             else:
-                joined_url = urljoin(base_url, s)
-                if _is_direct_video_stream(joined_url):
-                    out_lines.append(joined_url)
-                else:
-                    out_lines.append(_wrap_noproxy_getcontent(joined_url))
+                joined_url = clean_url(urljoin(base_url, s))
+                out_lines.append(_wrap_noproxy_getcontent(joined_url))
         body = "\n".join(out_lines).strip() + "\n"
-        status_code = 200 if resp_status == 200 else resp_status
-    else:
+    elif _is_media_format(base_url, r.headers) or _is_media_format(raw_url, r.headers):
+        # .ts, .mp4, .mkv, .m4v, .m4i, .mp3 veya video/* / audio/* ise sarmalama
         body = (
             "#EXTM3U\n"
             "#EXT-X-VERSION:3\n"
             "#EXT-X-STREAM-INF:BANDWIDTH=6000000\n"
             f"{base_url}\n"
+        )
+        status_code = 200
+    else:
+        # #EXTM3U yok ve bilinen video/ses formati da degilse: sarmali body
+        body = (
+            "#EXTM3U\n"
+            "#EXT-X-VERSION:3\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=6000000\n"
+            f"{_wrap_noproxy_getcontent(base_url)}\n"
         )
         status_code = 200
 
@@ -1322,7 +1285,6 @@ def noproxy_getcontent_m3u8():
         mimetype="application/vnd.apple.mpegurl",
         headers=m3u8_headers,
     )
-
 
 ensure_background_updater()
 
