@@ -993,6 +993,17 @@ def dsmart_route(tvg_id: str):
                         break
             return best_pair
 
+    def _rewrite_uri_attr(line: str, base_url: str, wrap: bool = True) -> str:
+        def _repl(m):
+            q = m.group(1)
+            raw_uri = m.group(2).strip()
+            joined = clean_url(urljoin(base_url, raw_uri))
+            if wrap:
+                joined = _wrap_noproxy_getcontent(joined)
+            return f"URI={q}{joined}{q}"
+
+        return re.sub(r'URI=(["\'])([^"\']+)\1', _repl, line)
+
     def build_master_m3u8(master_url: str, raw_manifest: str) -> str:
         text = (raw_manifest or "").strip()
         if "#EXT-X-STREAM-INF" in text:
@@ -1005,25 +1016,31 @@ def dsmart_route(tvg_id: str):
                     out.append(line)
                     j = i + 1
                     while j < len(lines) and (not lines[j].strip() or lines[j].strip().startswith("#")):
-                        if lines[j].strip().startswith("#"):
-                            out.append(lines[j].strip())
+                        tag_line = lines[j].strip()
+                        if tag_line.startswith("#"):
+                            # STREAM-INF ile variant arasına dusen etiketlerde de URI varsa birlestir/sar
+                            out.append(_rewrite_uri_attr(tag_line, master_url, wrap=True))
                         j += 1
                     if j < len(lines):
                         variant_url = clean_url(urljoin(master_url, lines[j].strip()))
                         out.append(_wrap_noproxy_getcontent(variant_url))
                         i = j + 1
                         continue
-                out.append(line)
+                elif line.startswith("#"):
+                    # #EXT-X-MEDIA (Turkce ses URI="nowtv1080p_1.m3u8?...") vb. satirlar
+                    out.append(_rewrite_uri_attr(line, master_url, wrap=True))
+                else:
+                    out.append(line)
                 i += 1
             return "\n".join(out).strip() + "\n"
 
-        # Kaynak master degilse (1080p media kaldiysa) tek variant'li master uret
         return (
             "#EXTM3U\n"
             "#EXT-X-VERSION:3\n"
             "#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080\n"
             f"{_wrap_noproxy_getcontent(master_url)}\n"
         )
+
 
     def m3u8_response(body: str):
         return app.response_class(
