@@ -21,13 +21,9 @@ TR_TZ = ZoneInfo("Europe/Istanbul")
 
 app = Flask(__name__)
 
-VIDEO_EXT_RE = re.compile(
-    r"\.(?:mp4|ts|m4v|m4s|m4i|webm|mkv|avi|mov|flv|m2ts|mts|aac|m4a)(?:$|[?#&])",
-    re.IGNORECASE,
-)
-
-M4V_OR_VIDEO_RE = re.compile(
-    r"(?:\.(?:m4v|mp4|ts|m4s|m4i|webm|mkv|avi|mov|flv|m2ts|mts|aac|m4a)(?:$|[?#&])|[-_]hls\.m4v)",
+M4V_URL_RE = re.compile(r"\.m4v(?=$|[?#&])", re.IGNORECASE)
+VIDEO_URL_RE = re.compile(
+    r"\.(?:m4v|mp4|ts|m4s|m4i|webm|mkv|avi|mov|flv|m2ts|mts|aac|m4a)(?:$|[?#&])",
     re.IGNORECASE,
 )
 
@@ -92,21 +88,38 @@ _RECTV_EXPIRES_TS: float = 0.0
 _LAST_SYNC_BASE: str | None = None
 _LAST_EXPORTED: int = 0
 
+def _has_m4v_url(url: str) -> bool:
+    if not url:
+        return False
+    return bool(M4V_URL_RE.search(url) or M4V_URL_RE.search(urlparse(url).path or ""))
+
+
 def _is_direct_video_stream(url: str, response_headers=None) -> bool:
     if not url:
         return False
+    if _has_m4v_url(url):
+        return True
     if response_headers:
         ctype = (response_headers.get("Content-Type") or "").lower()
-        # application/octet-stream dahil edilmez; m3u8 manifestleri erken kesilmesin
         if ctype.startswith("video/") or "video/mp4" in ctype or "video/x-m4v" in ctype:
             return True
-    parsed = urlparse(url)
-    path = (parsed.path or "").lower()
-    return bool(
-        path.endswith(".m4v")
-        or M4V_OR_VIDEO_RE.search(path)
-        or M4V_OR_VIDEO_RE.search(url)
-    )
+    return bool(VIDEO_URL_RE.search(url) or VIDEO_URL_RE.search(urlparse(url).path or ""))
+
+
+def _extract_full_url_param() -> str:
+    """Ham query string'den url= sonrasindaki tum & parametrelerini (st, e, userid vb.) korur."""
+    qs_bytes = request.query_string or b""
+    qs = qs_bytes.decode("latin-1", errors="replace")
+    m = re.search(r"(?:^|&)url=([^#]*)", qs)
+    if m:
+        val = m.group(1)
+        # %26 / %3D gibi encode'luysa cozer; ham & varsa oldugu gibi korur
+        if "%" in val:
+            from urllib.parse import unquote
+            val = unquote(val)
+        return val.strip()
+    return (request.args.get("url") or "").strip()
+
 
 
 
@@ -1188,7 +1201,7 @@ def dsmart_route(tvg_id: str):
 @app.route("/noproxy-getcontent.m3u8", methods=["GET", "HEAD"])
 @app.route("/noproxy-getcontent-m3u8", methods=["GET", "HEAD"])
 def noproxy_getcontent_m3u8():
-    raw_url = (request.args.get("url") or "").strip()
+    raw_url = _extract_full_url_param()
     if not raw_url or not raw_url.startswith(("http://", "https://")):
         return jsonify({"error": "gecerli url parametresi gerekli"}), 400
 
@@ -1220,10 +1233,11 @@ def noproxy_getcontent_m3u8():
     resp_headers = r.headers
     resp_status = r.status_code
 
-    # Video ise chunk okumadan kapat ve dogrudan application/vnd.apple.mpegurl M3U8 don
+    # .m4v URL kontrolu (sadece bitis degil, tum URL/query icinde .m4v arar)
     if resp_status in (200, 206) and (
-        _is_direct_video_stream(base_url, resp_headers)
-        or _is_direct_video_stream(raw_url, resp_headers)
+        _has_m4v_url(base_url)
+        or _has_m4v_url(raw_url)
+        or _is_direct_video_stream(base_url, resp_headers)
     ):
         r.close()
         body = (
