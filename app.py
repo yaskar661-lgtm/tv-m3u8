@@ -818,6 +818,7 @@ def status_info():
     })
 
 
+
 @app.route("/dsmart/<tvg_id>", methods=["GET", "HEAD"])
 def dsmart_route(tvg_id: str):
     from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -825,18 +826,20 @@ def dsmart_route(tvg_id: str):
     tvg_id_pattern = re.compile(r'tvg-id=["\']?([^"\'\s,]+)["\']?', re.IGNORECASE)
     tvg_name_pattern = re.compile(r'tvg-name=["\']?([^"\']+)["\']?', re.IGNORECASE)
     cfg = {
+        # Once dogrudan patronyt.m3u; Render sadece yedek
         "playlist_urls": [
-            "https://tv-m3u8.onrender.com/playlist?url=http://87.121.104.29:1071/patronyt.m3u",
             "http://87.121.104.29:1071/patronyt.m3u",
+            "https://tv-m3u8.onrender.com/playlist?url=http://87.121.104.29:1071/patronyt.m3u",
         ],
         "primary_base": "https://dsmart-new-live.ercdn.net/",
         "fallback_bases": [
             "https://demiroren.daioncdn.net/",
             "https://dsmartgo.daioncdn.net/",
         ],
-        "allowed_tokens": ("dsmart-new-live.ercdn.net", "dsmart"),
-        "max_workers": 6,
-        "probe_timeout": 4.5,
+        "allowed_tokens": ("dsmart-new-live.ercdn.net", "ercdn.net", "daioncdn.net", "dsmart"),
+        "max_workers": 8,
+        "playlist_timeout": 3.5,
+        "probe_timeout": 3.5,
     }
 
     def next_stream_line(lines: list[str], start_idx: int) -> str | None:
@@ -879,19 +882,19 @@ def dsmart_route(tvg_id: str):
         p = urlparse(url)
         hdrs = {**HEADERS, "Referer": f"{p.scheme}://{p.netloc}/" if p.scheme and p.netloc else ""}
         try:
-            r = requests.get(url, headers=hdrs, timeout=8, verify=False, allow_redirects=False)
+            r = requests.get(url, headers=hdrs, timeout=5, verify=False, allow_redirects=False)
             loc = (r.headers.get("Location") or "").strip()
             if r.status_code in (301, 302, 303, 307, 308) and loc:
                 resolved = urljoin(url, loc)
                 try:
-                    r2 = requests.get(resolved, headers=hdrs, timeout=8, verify=False, allow_redirects=True)
+                    r2 = requests.get(resolved, headers=hdrs, timeout=5, verify=False, allow_redirects=True)
                     return (r2.url or resolved), r2.text
                 except requests.RequestException:
                     return resolved, ""
         except requests.RequestException:
             pass
         try:
-            r = requests.get(url, headers=hdrs, timeout=8, verify=False, allow_redirects=True)
+            r = requests.get(url, headers=hdrs, timeout=5, verify=False, allow_redirects=True)
             return (r.url or url), r.text
         except requests.RequestException:
             return url, ""
@@ -904,43 +907,37 @@ def dsmart_route(tvg_id: str):
             return urljoin(root, tail)
         return urljoin(root, url_or_path.lstrip("/"))
 
-    def extract_variants(manifest_text: str, base_url: str, fallback_url: str) -> list[tuple[int, str]]:
-        candidates: list[tuple[int, str]] = []
-        seen: set[str] = set()
-        lines = manifest_text.splitlines()
+    def master_candidates_from_url(url: str) -> list[str]:
+        p = urlparse(url)
+        parts = [seg for seg in p.path.split("/") if seg]
+        if not parts:
+            return [url]
+        query = f"?{p.query}" if p.query else ""
+        candidates: list[str] = []
 
-        for i, line in enumerate(lines):
-            if line.startswith("#EXT-X-STREAM-INF"):
-                m_bw = re.search(r"BANDWIDTH=(\d+)", line)
-                bw = int(m_bw.group(1)) if m_bw else 0
-                for j in range(i + 1, len(lines)):
-                    nxt = lines[j].strip()
-                    if not nxt or nxt.startswith("#"):
-                        continue
-                    full = clean_url(urljoin(base_url, nxt))
-                    if full not in seen:
-                        seen.add(full)
-                        res_bonus = 0
-                        for res, pts in (("2160", 4_000_000), ("1080", 3_000_000), ("720", 2_000_000), ("480", 1_000_000)):
-                            if res in full.lower():
-                                res_bonus = max(res_bonus, pts)
-                        candidates.append((max(bw, res_bonus), full))
-                    break
+        # Zaten master ise once kendisi
+        if "master" in parts[-1].lower():
+            candidates.append(url)
 
-        if not candidates:
-            for m in M3U8_RE.findall(manifest_text):
-                full = clean_url(urljoin(base_url, m))
-                if full not in seen:
-                    seen.add(full)
-                    candidates.append((1, full))
+        # Son segment 1080p/chunklist/media ise ust dizinde master.m3u8 dene
+        for depth in (1, 2):
+            if len(parts) > depth:
+                prefix = "/".join(parts[:-depth])
+                for name in ("master.m3u8", "playlist.m3u8", "index.m3u8"):
+                    candidates.append(f"{p.scheme}://{p.netloc}/{prefix}/{name}{query}")
 
-        if not candidates and fallback_url:
-            candidates.append((0, clean_url(fallback_url)))
+        # nowtv1080p_2_... gibi isimlerde kalite ekini temizleyip master.m3u8 dene
+        last = parts[-1]
+        cleaned = re.sub(r"(?:_|-)?(?:2160p|1080p|720p|480p|360p|chunklist|media).*$", "", last, flags=re.I)
+        if cleaned and len(parts) > 1:
+            prefix = "/".join(parts[:-1])
+            for suffix in ("_master.m3u8", ".m3u8"):
+                candidates.append(f"{p.scheme}://{p.netloc}/{prefix}/{cleaned}{suffix}{query}")
 
-        candidates.sort(key=lambda x: x[0], reverse=True)
-        return candidates
+        candidates.append(url)
+        return list(dict.fromkeys(candidates))
 
-    def probe_one(url: str, referer: str) -> tuple[str, str] | None:
+    def probe_master(url: str, referer: str) -> tuple[str, str] | None:
         parsed = urlparse(url)
         origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else ""
         hdrs = {**HEADERS, "Referer": referer}
@@ -948,21 +945,20 @@ def dsmart_route(tvg_id: str):
             hdrs["Origin"] = origin
         try:
             r = requests.get(url, headers=hdrs, timeout=cfg["probe_timeout"], verify=False, allow_redirects=True)
-            if r.status_code == 200 and (
-                "#EXTM3U" in r.text or ".m3u8" in r.text.lower() or ".ts" in r.text.lower()
-            ):
-                return (r.url or url, r.text)
+            txt = r.text or ""
+            if r.status_code == 200 and "#EXT-X-STREAM-INF" in txt:
+                return (r.url or url, txt)
         except requests.RequestException:
             return None
         return None
 
-    def pool_first_ok(urls: list[str], referer: str) -> tuple[str, str] | None:
+    def pool_first_master(urls: list[str], referer: str) -> tuple[str, str] | None:
         unique_urls = list(dict.fromkeys(u for u in urls if u))
         if not unique_urls:
             return None
         workers = min(cfg["max_workers"], len(unique_urls))
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            future_to_idx = {pool.submit(probe_one, u, referer): idx for idx, u in enumerate(unique_urls)}
+            future_to_idx = {pool.submit(probe_master, u, referer): idx for idx, u in enumerate(unique_urls)}
             best_idx: int | None = None
             best_pair: tuple[str, str] | None = None
             for fut in as_completed(future_to_idx):
@@ -975,25 +971,36 @@ def dsmart_route(tvg_id: str):
                         break
             return best_pair
 
-    def build_m3u8_content(stream_url: str, raw_manifest: str) -> str:
+    def build_master_m3u8(master_url: str, raw_manifest: str) -> str:
         text = (raw_manifest or "").strip()
-        if "#EXTM3U" in text:
-            out_lines: list[str] = []
-            for line in text.splitlines():
-                s = line.strip()
-                if not s:
-                    out_lines.append("")
-                    continue
-                if s.startswith("#"):
-                    out_lines.append(s)
-                else:
-                    out_lines.append(urljoin(stream_url, s))
-            return "\n".join(out_lines).strip() + "\n"
+        if "#EXT-X-STREAM-INF" in text:
+            lines = text.splitlines()
+            out: list[str] = []
+            i = 0
+            while i < len(lines):
+                line = lines[i].strip()
+                if line.startswith("#EXT-X-STREAM-INF"):
+                    out.append(line)
+                    j = i + 1
+                    while j < len(lines) and (not lines[j].strip() or lines[j].strip().startswith("#")):
+                        if lines[j].strip().startswith("#"):
+                            out.append(lines[j].strip())
+                        j += 1
+                    if j < len(lines):
+                        variant_url = clean_url(urljoin(master_url, lines[j].strip()))
+                        out.append(_wrap_noproxy_getcontent(variant_url))
+                        i = j + 1
+                        continue
+                out.append(line)
+                i += 1
+            return "\n".join(out).strip() + "\n"
+
+        # Kaynak master degilse (1080p media kaldiysa) tek variant'li master uret
         return (
             "#EXTM3U\n"
             "#EXT-X-VERSION:3\n"
-            "#EXT-X-STREAM-INF:BANDWIDTH=8000000\n"
-            f"{stream_url}\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080\n"
+            f"{_wrap_noproxy_getcontent(master_url)}\n"
         )
 
     def m3u8_response(body: str):
@@ -1004,6 +1011,7 @@ def dsmart_route(tvg_id: str):
             headers={
                 "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
                 "Cache-Control": "no-store",
+                "Access-Control-Allow-Origin": "*",
             },
         )
 
@@ -1017,7 +1025,7 @@ def dsmart_route(tvg_id: str):
     force = request.args.get("refresh") == "1"
     debug = request.args.get("debug") == "1"
 
-    cache_key = f"dsmart_m3u8||{norm_tr(clean_tvg)}||{playlist_override}"
+    cache_key = f"dsmart_master_m3u8||{norm_tr(clean_tvg)}||{playlist_override}"
     now_dt = now_tr()
     now_ts = now_dt.timestamp()
 
@@ -1025,23 +1033,22 @@ def dsmart_route(tvg_id: str):
         with _LOCK:
             cached = _URL_CACHE.get(cache_key)
             if cached and now_ts < cached[0]:
-                cached_url = cached[1]
-                try:
-                    cp = urlparse(cached_url)
-                    body = fetch_html(cached_url, referer=f"{cp.scheme}://{cp.netloc}/")
-                    m3u8_body = build_m3u8_content(cached_url, body)
-                except requests.RequestException:
-                    m3u8_body = build_m3u8_content(cached_url, "")
+                master_url, raw_master = cached[1], (cached[2] if len(cached) > 2 else "")
+                if not raw_master:
+                    found_m = pool_first_master(master_candidates_from_url(master_url), referer=master_url)
+                    if found_m:
+                        master_url, raw_master = found_m
+                body = build_master_m3u8(master_url, raw_master)
                 if debug:
                     return jsonify({
                         "source": "cache",
                         "tvg_id": clean_tvg,
-                        "selected": cached_url,
+                        "master_url": master_url,
                         "expires_at_tr": datetime.fromtimestamp(cached[0], TR_TZ).isoformat(),
                     })
-                return m3u8_response(m3u8_body)
+                return m3u8_response(body)
 
-    # 1) M3U kaynağından tvg-id ile ilk yayın URL'sini bul
+    # 1) Once patronyt.m3u, basarisizsa Render fallback
     initial_url: str | None = None
     last_content = ""
     used_playlist = ""
@@ -1049,7 +1056,9 @@ def dsmart_route(tvg_id: str):
     for src_url in sources:
         try:
             p = urlparse(src_url)
-            content = fetch_html(src_url, referer=f"{p.scheme}://{p.netloc}/")
+            hdrs = {**HEADERS, "Referer": f"{p.scheme}://{p.netloc}/" if p.scheme and p.netloc else ""}
+            r = requests.get(src_url, headers=hdrs, timeout=cfg["playlist_timeout"], verify=False, allow_redirects=True)
+            content = r.text or ""
             last_content = content
             used_playlist = src_url
         except requests.RequestException:
@@ -1064,59 +1073,47 @@ def dsmart_route(tvg_id: str):
             break
 
     if not initial_url:
-        sample_extinf = [
-            ln.strip() for ln in last_content.splitlines() if ln.strip().startswith("#EXTINF")
-        ][:5]
         return jsonify({
-            "error": "M3U içinde tvg-id yayın URL'si bulunamadı",
+            "error": "M3U icinde tvg-id yayin URL'si bulunamadi",
             "tvg_id": clean_tvg,
             "used_playlist": used_playlist,
             "content_len": len(last_content),
-            "sample_extinf": sample_extinf,
         }), 404
 
-    # 2) initial_url yönlendirmesini çöz ve içeriği çek
+    # 2) Redirect coz ve master adaylarini paralel tara
     resolved_url, manifest_text = resolve_redirect_url(initial_url)
     if not any(tok in resolved_url.lower() for tok in cfg["allowed_tokens"]) and not any(
         tok in initial_url.lower() for tok in cfg["allowed_tokens"]
     ):
         return jsonify({
-            "error": "URL dsmart-new-live.ercdn.net veya dsmart içermiyor",
+            "error": "URL D-Smart/CDN domaini icermiyor",
             "tvg_id": clean_tvg,
             "initial_url": initial_url,
             "resolved_url": resolved_url,
         }), 422
 
-    variants = extract_variants(manifest_text, resolved_url, resolved_url)
+    candidate_urls: list[str] = []
+    if "#EXT-X-STREAM-INF" in (manifest_text or ""):
+        candidate_urls.append(resolved_url)
+    candidate_urls.extend(master_candidates_from_url(resolved_url))
 
-    # 3) Önce birincil base (dsmart-new-live.ercdn.net) ile ThreadPool dene
-    primary_urls = [join_base(cfg["primary_base"], u) for _, u in variants]
-    matched = pool_first_ok(primary_urls, referer=resolved_url)
-    source = "dsmart_primary"
+    for base in (cfg["primary_base"], *cfg["fallback_bases"]):
+        candidate_urls.extend(master_candidates_from_url(join_base(base, resolved_url)))
 
-    # 4) Başarısızsa yedek base'lerle (demiroren / dsmartgo) ThreadPool dene
-    if not matched:
-        fallback_urls: list[str] = []
-        for base in cfg["fallback_bases"]:
-            for _, u in variants:
-                fallback_urls.append(join_base(base, u))
-        matched = pool_first_ok(fallback_urls, referer=resolved_url)
-        source = "dsmart_fallback"
+    matched = pool_first_master(candidate_urls, referer=resolved_url)
+    if matched:
+        master_url, master_manifest = matched
+        source = "master_manifest"
+    else:
+        # Sunucu master.m3u8 vermiyorsa mevcut resolved_url ile sarmala
+        master_url, master_manifest = resolved_url, manifest_text
+        source = "fallback_variant"
 
-    if not matched:
-        return jsonify({
-            "error": "Birincil ve yedek D-Smart base URL'lerinden çalışan yayın bulunamadı",
-            "tvg_id": clean_tvg,
-            "initial_url": initial_url,
-            "resolved_url": resolved_url,
-            "primary_candidates": primary_urls,
-        }), 502
+    exp_ts = extract_expires_ts(master_url) or (now_ts + RECTV_CFG["url_cache_ttl_sec"])
+    with _LOCK:
+        _URL_CACHE[cache_key] = (exp_ts, master_url, master_manifest)
 
-    chosen_url, chosen_manifest = matched
-    exp_ts = extract_expires_ts(chosen_url) or (now_ts + RECTV_CFG["url_cache_ttl_sec"])
-    set_url_cache(cache_key, chosen_url, exp_ts)
-
-    m3u8_body = build_m3u8_content(chosen_url, chosen_manifest)
+    body = build_master_m3u8(master_url, master_manifest)
     if debug:
         return jsonify({
             "source": source,
@@ -1124,13 +1121,72 @@ def dsmart_route(tvg_id: str):
             "used_playlist": used_playlist,
             "initial_url": initial_url,
             "resolved_url": resolved_url,
-            "selected": chosen_url,
-            "expires_at_tr": datetime.fromtimestamp(exp_ts, TR_TZ).isoformat(),
-            "preview": m3u8_body[:500],
+            "master_url": master_url,
+            "preview": body[:600],
         })
-    return m3u8_response(m3u8_body)
+    return m3u8_response(body)
 
 
+
+@app.route("/noproxy-getcontent.m3u8", methods=["GET", "HEAD"])
+@app.route("/noproxy-getcontent-m3u8", methods=["GET", "HEAD"])
+def noproxy_getcontent_m3u8():
+    raw_url = (request.args.get("url") or "").strip()
+    if not raw_url or not raw_url.startswith(("http://", "https://")):
+        return jsonify({"error": "gecerli url parametresi gerekli"}), 400
+
+    parsed = urlparse(raw_url)
+    referer = f"{parsed.scheme}://{parsed.netloc}/" if parsed.scheme and parsed.netloc else ""
+    hdrs = {**HEADERS, "Referer": referer}
+    if referer:
+        hdrs["Origin"] = referer.rstrip("/")
+
+    try:
+        r = requests.get(raw_url, headers=hdrs, timeout=6, verify=False, allow_redirects=True)
+    except requests.RequestException as exc:
+        return jsonify({"error": "kaynak manifest alinamadi", "detail": str(exc)}), 502
+
+    base_url = r.url or raw_url
+    text = r.text or ""
+
+    if "#EXTM3U" in text:
+        out_lines: list[str] = []
+        for line in text.splitlines():
+            s = line.strip()
+            if not s:
+                out_lines.append("")
+                continue
+            if s.startswith("#"):
+                def _repl_uri(m):
+                    q = m.group(1)
+                    u = urljoin(base_url, m.group(2))
+                    return f"URI={q}{u}{q}"
+
+                out_lines.append(re.sub(r'URI=(["\'])([^"\']+)\1', _repl_uri, s))
+            else:
+                out_lines.append(urljoin(base_url, s))
+        body = "\n".join(out_lines).strip() + "\n"
+        status_code = 200 if r.status_code == 200 else r.status_code
+    else:
+        # #EXTM3U yoksa doğrudan application/vnd.apple.mpegurl ile HLS gövdesi üret
+        body = (
+            "#EXTM3U\n"
+            "#EXT-X-VERSION:3\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=6000000\n"
+            f"{base_url}\n"
+        )
+        status_code = 200
+
+    return app.response_class(
+        response=body,
+        status=status_code,
+        mimetype="application/vnd.apple.mpegurl",
+        headers={
+            "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
+            "Cache-Control": "no-store",
+            "Access-Control-Allow-Origin": "*",
+        },
+    )
 
 ensure_background_updater()
 
