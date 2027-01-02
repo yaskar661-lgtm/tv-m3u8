@@ -1240,17 +1240,12 @@ def noproxy_getcontent_m3u8():
                 def _repl_uri(m):
                     q = m.group(1)
                     joined_uri = urljoin(base_url, m.group(2).strip())
-                    if ".m3u8" in joined_uri.lower():
-                        joined_uri = _wrap_noproxy_getcontent(joined_uri)
-                    return f"URI={q}{joined_uri}{q}"
+                    return f"URI={q}{_wrap_noproxy_getcontent(joined_uri)}{q}"
 
                 out_lines.append(re.sub(r'URI=(["\'])([^"\']+)\1', _repl_uri, s))
             else:
                 joined_url = urljoin(base_url, s)
-                if ".m3u8" in joined_url.lower():
-                    out_lines.append(_wrap_noproxy_getcontent(joined_url))
-                else:
-                    out_lines.append(joined_url)
+                out_lines.append(_wrap_noproxy_getcontent(joined_url))
         body = "\n".join(out_lines).strip() + "\n"
         status_code = 200 if resp_status == 200 else resp_status
     else:
