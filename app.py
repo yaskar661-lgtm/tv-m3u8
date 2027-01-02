@@ -827,6 +827,7 @@ def dsmart_route(tvg_id: str):
     cfg = {
         "playlist_urls": [
             "https://tv-m3u8.onrender.com/playlist?url=http://87.121.104.29:1071/patronyt.m3u",
+            "http://87.121.104.29:1071/patronyt.m3u",
         ],
         "primary_base": "https://dsmart-new-live.ercdn.net/",
         "fallback_bases": [
@@ -846,12 +847,10 @@ def dsmart_route(tvg_id: str):
         return None
 
     def find_stream_url_by_tvg_id(m3u_content: str, target_tvg_id: str) -> str | None:
-        """M3U içinde tvg-id (veya fallback olarak tvg-name/başlık) satırını bulup ilk yayın URL'sini döndürür."""
         lines = m3u_content.splitlines()
         target = target_tvg_id.strip().lower()
         target_compact = re.sub(r"[^a-z0-9]+", "", norm_tr(target_tvg_id))
 
-        # 1) Birebir tvg-id eşleşmesi
         for i, line in enumerate(lines):
             if line.startswith("#EXTINF"):
                 match = tvg_id_pattern.search(line)
@@ -860,7 +859,6 @@ def dsmart_route(tvg_id: str):
                     if u:
                         return u
 
-        # 2) Esnek eşleşme: tvg-id / tvg-name / satır metni içinde kompakt eşleşme
         for i, line in enumerate(lines):
             if not line.startswith("#EXTINF"):
                 continue
@@ -876,6 +874,27 @@ def dsmart_route(tvg_id: str):
                     return u
 
         return None
+
+    def resolve_redirect_url(url: str) -> tuple[str, str]:
+        p = urlparse(url)
+        hdrs = {**HEADERS, "Referer": f"{p.scheme}://{p.netloc}/" if p.scheme and p.netloc else ""}
+        try:
+            r = requests.get(url, headers=hdrs, timeout=8, verify=False, allow_redirects=False)
+            loc = (r.headers.get("Location") or "").strip()
+            if r.status_code in (301, 302, 303, 307, 308) and loc:
+                resolved = urljoin(url, loc)
+                try:
+                    r2 = requests.get(resolved, headers=hdrs, timeout=8, verify=False, allow_redirects=True)
+                    return (r2.url or resolved), r2.text
+                except requests.RequestException:
+                    return resolved, ""
+        except requests.RequestException:
+            pass
+        try:
+            r = requests.get(url, headers=hdrs, timeout=8, verify=False, allow_redirects=True)
+            return (r.url or url), r.text
+        except requests.RequestException:
+            return url, ""
 
     def join_base(base: str, url_or_path: str) -> str:
         root = base.rstrip("/") + "/"
@@ -1025,26 +1044,23 @@ def dsmart_route(tvg_id: str):
     # 1) M3U kaynağından tvg-id ile ilk yayın URL'sini bul
     initial_url: str | None = None
     last_content = ""
+    used_playlist = ""
     sources = [playlist_override] if playlist_override else cfg["playlist_urls"]
     for src_url in sources:
         try:
             p = urlparse(src_url)
             content = fetch_html(src_url, referer=f"{p.scheme}://{p.netloc}/")
             last_content = content
+            used_playlist = src_url
         except requests.RequestException:
+            continue
+
+        if "#EXTINF" not in content:
             continue
 
         found = find_stream_url_by_tvg_id(content, clean_tvg)
         if found:
             initial_url = clean_url(found)
-            break
-
-        for m in M3U8_RE.findall(content):
-            u = clean_url(m)
-            if clean_tvg.lower() in u.lower() and any(tok in u.lower() for tok in cfg["allowed_tokens"]):
-                initial_url = u
-                break
-        if initial_url:
             break
 
     if not initial_url:
@@ -1054,29 +1070,28 @@ def dsmart_route(tvg_id: str):
         return jsonify({
             "error": "M3U içinde tvg-id yayın URL'si bulunamadı",
             "tvg_id": clean_tvg,
+            "used_playlist": used_playlist,
             "content_len": len(last_content),
             "sample_extinf": sample_extinf,
         }), 404
 
-    if not any(tok in initial_url.lower() for tok in cfg["allowed_tokens"]):
+    # 2) initial_url yönlendirmesini çöz ve içeriği çek
+    resolved_url, manifest_text = resolve_redirect_url(initial_url)
+    if not any(tok in resolved_url.lower() for tok in cfg["allowed_tokens"]) and not any(
+        tok in initial_url.lower() for tok in cfg["allowed_tokens"]
+    ):
         return jsonify({
             "error": "URL dsmart-new-live.ercdn.net veya dsmart içermiyor",
             "tvg_id": clean_tvg,
             "initial_url": initial_url,
+            "resolved_url": resolved_url,
         }), 422
 
-    # 2) İçeriği çekip varyantları çıkar
-    try:
-        ip = urlparse(initial_url)
-        manifest_text = fetch_html(initial_url, referer=f"{ip.scheme}://{ip.netloc}/")
-    except requests.RequestException as e:
-        return jsonify({"error": f"M3U8 içeriği çekilemedi: {e}", "initial_url": initial_url}), 502
-
-    variants = extract_variants(manifest_text, initial_url, initial_url)
+    variants = extract_variants(manifest_text, resolved_url, resolved_url)
 
     # 3) Önce birincil base (dsmart-new-live.ercdn.net) ile ThreadPool dene
     primary_urls = [join_base(cfg["primary_base"], u) for _, u in variants]
-    matched = pool_first_ok(primary_urls, referer=initial_url)
+    matched = pool_first_ok(primary_urls, referer=resolved_url)
     source = "dsmart_primary"
 
     # 4) Başarısızsa yedek base'lerle (demiroren / dsmartgo) ThreadPool dene
@@ -1085,7 +1100,7 @@ def dsmart_route(tvg_id: str):
         for base in cfg["fallback_bases"]:
             for _, u in variants:
                 fallback_urls.append(join_base(base, u))
-        matched = pool_first_ok(fallback_urls, referer=initial_url)
+        matched = pool_first_ok(fallback_urls, referer=resolved_url)
         source = "dsmart_fallback"
 
     if not matched:
@@ -1093,6 +1108,7 @@ def dsmart_route(tvg_id: str):
             "error": "Birincil ve yedek D-Smart base URL'lerinden çalışan yayın bulunamadı",
             "tvg_id": clean_tvg,
             "initial_url": initial_url,
+            "resolved_url": resolved_url,
             "primary_candidates": primary_urls,
         }), 502
 
@@ -1105,12 +1121,15 @@ def dsmart_route(tvg_id: str):
         return jsonify({
             "source": source,
             "tvg_id": clean_tvg,
+            "used_playlist": used_playlist,
             "initial_url": initial_url,
+            "resolved_url": resolved_url,
             "selected": chosen_url,
             "expires_at_tr": datetime.fromtimestamp(exp_ts, TR_TZ).isoformat(),
             "preview": m3u8_body[:500],
         })
     return m3u8_response(m3u8_body)
+
 
 
 ensure_background_updater()
