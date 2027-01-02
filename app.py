@@ -8,7 +8,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from typing import Any
-from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
+from urllib.parse import parse_qsl, parse_qs, quote, unquote, urlencode, urljoin, urlparse, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
 import requests
@@ -104,8 +104,19 @@ def _wrap_noproxy_getcontent(target_url: str) -> str:
 
 
 def _normalize_query_url(url: str) -> str:
-    fixed = re.sub(r"([?&][^?]+)\?", r"\1&", url)
-    return fixed.rstrip("?&")
+    fixed = re.sub(r"([?&][^?]+)\?", r"\1&", url).rstrip("?&")
+    parts = urlsplit(fixed)
+    if not parts.query:
+        return fixed
+    seen: set[str] = set()
+    deduped: list[tuple[str, str]] = []
+    for k, v in parse_qsl(parts.query, keep_blank_values=True):
+        if k in seen:
+            continue
+        seen.add(k)
+        deduped.append((k, v))
+    query = urlencode(deduped, safe=":/")
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
 
 
 def _extract_full_url_param() -> str:
@@ -1234,7 +1245,7 @@ def noproxy_getcontent_m3u8():
                 break
 
         sample = bytes(raw_chunks[:256])
-        if _is_html_response(resp_headers, sample):
+        if _is_html_response(resp_headers, sample) and resp_status not in (401, 403):
             return jsonify({
                 "error": "kaynak html sayfa dondurdu",
                 "status": resp_status,
