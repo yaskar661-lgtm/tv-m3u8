@@ -123,14 +123,6 @@ def has_rectv_scheme(url: str) -> bool:
     return url.strip().lower().startswith(("rectv://", "rectv:"))
 
 
-def pick_by_target(urls: list[str], target_slot: str) -> str:
-    if not urls:
-        raise ValueError("urls boş olamaz")
-    if target_slot == "2":
-        return urls[min(1, len(urls) - 1)]
-    return urls[0]
-
-
 def get_output_dir() -> str:
     base_dir = os.path.dirname(os.path.abspath(__file__))
     out_dir = os.path.join(base_dir, RECTV_CFG["output_dir"])
@@ -375,7 +367,7 @@ def _load_stream_map_from_disk() -> dict[str, list[str]]:
         except Exception:
             continue
         if urls:
-            loaded[safe_name] = urls
+            loaded[safe_name] = list(dict.fromkeys(urls))
     return loaded
 
 
@@ -425,7 +417,6 @@ def sync_rectv_channels(force: bool = False) -> tuple[str, int]:
         out_dir = get_output_dir()
         bein_domain = _find_bein_haber_domain(channels)
         new_map: dict[str, list[str]] = {}
-        exported = 0
 
         for item in channels:
             title = str(item.get("title") or "").strip()
@@ -446,17 +437,21 @@ def sync_rectv_channels(force: bool = False) -> tuple[str, int]:
                 continue
 
             safe_name = sanitize_filename(title)
+            merged = list(dict.fromkeys(new_map.get(safe_name, []) + target_urls))
+            new_map[safe_name] = merged
+
+        exported = 0
+        for safe_name, merged_urls in new_map.items():
             fpath = os.path.join(out_dir, f"{safe_name}.m3u8")
             tmp_path = f"{fpath}.tmp"
             lines = ["#EXTM3U", "#EXT-X-VERSION:3"]
-            for u in target_urls:
+            for u in merged_urls:
                 lines.append("#EXT-X-STREAM-INF:BANDWIDTH=8000000")
                 lines.append(u)
                 exported += 1
             with open(tmp_path, "w", encoding="utf-8") as f:
                 f.write("\n".join(lines) + "\n")
             os.replace(tmp_path, fpath)
-            new_map[safe_name] = target_urls
 
         exp_ts = _compute_rectv_expires_ts(new_map, now)
         _STREAM_MAP = new_map
@@ -555,23 +550,6 @@ def ensure_background_updater() -> None:
 
 @app.route("/rec", methods=["GET", "HEAD"])
 def rec_index():
-    target_raw = request.args.get("target", "").strip()
-    if target_raw in {"1", "2"}:
-        channel_hint = (
-            request.args.get("channel")
-            or request.args.get("name")
-            or RECTV_CFG["probe_channel"]
-        ).strip()
-
-        urls = _find_rectv_urls_cached(channel_hint)
-        if not urls and _STREAM_MAP:
-            first_key = sorted(_STREAM_MAP.keys())[0]
-            urls = _STREAM_MAP[first_key]
-        if not urls:
-            abort(404)
-
-        return redirect(pick_by_target(urls, target_raw), code=302)
-
     items = {k: f"/rec/{k}.m3u8" for k in sorted(_STREAM_MAP.keys())}
     return jsonify({
         "count": len(items),
@@ -585,9 +563,19 @@ def rec_index():
 @app.route("/rec/<name>.m3u8", methods=["GET", "HEAD"])
 def rec_redirect(name: str):
     safe_name = sanitize_filename(name)
-    urls = _STREAM_MAP.get(safe_name)
+    raw_urls = _STREAM_MAP.get(safe_name) or _find_rectv_urls_cached(name)
+    if not raw_urls:
+        abort(404)
+
+    urls = list(dict.fromkeys(u.strip() for u in raw_urls if u and u.strip()))
     if not urls:
         abort(404)
+
+    target_raw = request.args.get("target", "").strip()
+    if target_raw == "1":
+        return redirect(urls[0], code=302)
+    if target_raw == "2":
+        return redirect(urls[1] if len(urls) >= 2 else urls[0], code=302)
 
     idx_raw = request.args.get("idx", "0")
     target_url = urls[0]
@@ -639,11 +627,12 @@ def redirect_channel():
 
     if is_rectv_scheme:
         hint = target_url.split(":", 1)[-1].lstrip("/") or channel_hint
-        urls = _find_rectv_urls_cached(hint)
-        if not urls:
+        raw_urls = _find_rectv_urls_cached(hint)
+        if not raw_urls:
             return jsonify({"error": "RecTV kanal cache'inde bulunamadı", "hint": hint}), 404
 
-        chosen = pick_by_target(urls, slot_tag)
+        urls = list(dict.fromkeys(u.strip() for u in raw_urls if u and u.strip()))
+        chosen = urls[1] if (slot_tag == "2" and len(urls) >= 2) else urls[0]
         exp_ts = extract_expires_ts(chosen) or (_RECTV_EXPIRES_TS if _RECTV_EXPIRES_TS > now_ts else next_0300_ts(now_dt))
         set_url_cache(cache_key, chosen, exp_ts)
         if debug:
@@ -651,6 +640,7 @@ def redirect_channel():
                 "source": "rectv_scheme_cache",
                 "target": slot_tag or "default",
                 "selected": chosen,
+                "candidates": urls,
                 "expires_at_tr": datetime.fromtimestamp(exp_ts, TR_TZ).isoformat(),
             })
         return redirect(chosen, code=302)
@@ -659,24 +649,19 @@ def redirect_channel():
         html = fetch_html(target_url)
     except requests.RequestException as e:
         if is_rectv_url(target_url):
-            urls = _find_rectv_urls_cached(channel_hint or target_url)
-            if urls:
-                chosen = pick_by_target(urls, slot_tag)
+            raw_urls = _find_rectv_urls_cached(channel_hint or target_url)
+            if raw_urls:
+                urls = list(dict.fromkeys(u.strip() for u in raw_urls if u and u.strip()))
+                chosen = urls[1] if (slot_tag == "2" and len(urls) >= 2) else urls[0]
                 exp_ts = extract_expires_ts(chosen) or next_0300_ts(now_dt)
                 set_url_cache(cache_key, chosen, exp_ts)
                 return redirect(chosen, code=302)
         return jsonify({"error": f"İçerik alınamadı: {e}"}), 502
 
-    # 1. Önce src / data-src adayları (sıralı)
-    src_candidates = extract_src_m3u8(html, target_url)
-    ranked_src = sorted(
-        src_candidates,
-        key=lambda u: score_m3u8(u, tokens, channel_hint, bonus=25),
-        reverse=True,
-    ) if src_candidates else []
-
-    # 2. Ana M3U8_RE + alt sayfa adayları (sıralı, tekrarları düşerek)
+    # M3U8 adaylarını re.findall ile topla (src bonusunu da koruyarak sırala)
+    src_set = set(extract_src_m3u8(html, target_url))
     m3u8_candidates = list(dict.fromkeys(clean_url(m) for m in M3U8_RE.findall(html)))
+
     soup = BeautifulSoup(html, "html.parser")
     sub_links = []
     for tag in soup.find_all(["a", "iframe", "button", "div", "li"]):
@@ -717,14 +702,13 @@ def redirect_channel():
         except requests.RequestException:
             continue
 
-    ranked_all = sorted(
-        list(dict.fromkeys(ranked_src + m3u8_candidates)),
-        key=lambda u: score_m3u8(u, tokens, channel_hint, bonus=25 if u in ranked_src else 0),
-        reverse=True,
-    )
-
-    if ranked_all:
-        chosen = pick_by_target(ranked_all, slot_tag)
+    if m3u8_candidates:
+        ranked = sorted(
+            m3u8_candidates,
+            key=lambda u: score_m3u8(u, tokens, channel_hint, bonus=25 if u in src_set else 0),
+            reverse=True,
+        )
+        chosen = ranked[1] if (slot_tag == "2" and len(ranked) >= 2) else ranked[0]
         exp_ts = (
             extract_expires_ts(chosen) or next_0300_ts(now_dt)
             if use_expires_ttl
@@ -733,18 +717,19 @@ def redirect_channel():
         set_url_cache(cache_key, chosen, exp_ts)
         if debug:
             return jsonify({
-                "source": "src+regex",
+                "source": "regex_findall",
                 "target": slot_tag or "default",
                 "selected": chosen,
                 "expires_at_tr": datetime.fromtimestamp(exp_ts, TR_TZ).isoformat(),
-                "candidates": ranked_all,
+                "candidates": ranked,
             })
         return redirect(chosen, code=302)
 
-    # 3. Son fallback: cache'deki RecTV adayları
-    rec_urls = _find_rectv_urls_cached(channel_hint or target_url)
-    if rec_urls:
-        chosen = pick_by_target(rec_urls, slot_tag)
+    # Fallback: RecTV cache
+    raw_urls = _find_rectv_urls_cached(channel_hint or target_url)
+    if raw_urls:
+        urls = list(dict.fromkeys(u.strip() for u in raw_urls if u and u.strip()))
+        chosen = urls[1] if (slot_tag == "2" and len(urls) >= 2) else urls[0]
         exp_ts = extract_expires_ts(chosen) or next_0300_ts(now_dt)
         set_url_cache(cache_key, chosen, exp_ts)
         if debug:
@@ -752,6 +737,7 @@ def redirect_channel():
                 "source": "rectv_fallback",
                 "target": slot_tag or "default",
                 "selected": chosen,
+                "candidates": urls,
                 "expires_at_tr": datetime.fromtimestamp(exp_ts, TR_TZ).isoformat(),
             })
         return redirect(chosen, code=302)
