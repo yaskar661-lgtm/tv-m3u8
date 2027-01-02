@@ -464,8 +464,8 @@ def sync_rectv_channels(force: bool = False) -> tuple[str, int]:
         return active_base, exported
 
 
-def resolve_rectv_channel_cached(hint: str) -> str | None:
-    """Lazy-load yapmadan yalnızca bellek/diskteki RecTV cache'inden eşleştirir."""
+def _find_rectv_urls_cached(hint: str) -> list[str] | None:
+    """Lazy-load yapmadan yalnızca bellek/diskteki RecTV cache'inden aday listesini döndürür."""
     if not _STREAM_MAP:
         disk = _load_stream_map_from_disk()
         if disk:
@@ -478,14 +478,19 @@ def resolve_rectv_channel_cached(hint: str) -> str | None:
 
     slug = sanitize_filename(re.sub(r"-\d+$", "", hint.strip()))
     if slug in _STREAM_MAP:
-        return _STREAM_MAP[slug][0]
+        return _STREAM_MAP[slug]
 
     tokens = normalize_tokens(hint)
     for key, urls in _STREAM_MAP.items():
         key_n = norm_tr(key)
         if any(len(t) >= 3 and t in key_n for t in tokens):
-            return urls[0]
+            return urls
     return None
+
+
+def resolve_rectv_channel_cached(hint: str) -> str | None:
+    urls = _find_rectv_urls_cached(hint)
+    return urls[0] if urls else None
 
 
 def is_rectv_url(url: str) -> bool:
@@ -542,6 +547,24 @@ def ensure_background_updater() -> None:
 
 @app.route("/rec", methods=["GET", "HEAD"])
 def rec_index():
+    target_raw = request.args.get("target", "").strip()
+    if target_raw in {"1", "2"}:
+        channel_hint = (
+            request.args.get("channel")
+            or request.args.get("name")
+            or RECTV_CFG["probe_channel"]
+        ).strip()
+
+        urls = _find_rectv_urls_cached(channel_hint)
+        if not urls and _STREAM_MAP:
+            first_key = sorted(_STREAM_MAP.keys())[0]
+            urls = _STREAM_MAP[first_key]
+        if not urls:
+            abort(404)
+
+        idx = 0 if target_raw == "1" else min(1, len(urls) - 1)
+        return redirect(urls[idx], code=302)
+
     items = {k: f"/rec/{k}.m3u8" for k in sorted(_STREAM_MAP.keys())}
     return jsonify({
         "count": len(items),
@@ -573,6 +596,7 @@ def rec_redirect(name: str):
 def redirect_channel():
     target_url = request.args.get("url", "").strip()
     channel_override = request.args.get("channel", "").strip()
+    target_slot = request.args.get("target", "").strip()
     debug = request.args.get("debug") == "1"
     force = request.args.get("refresh") == "1"
 
@@ -587,7 +611,8 @@ def redirect_channel():
     channel_hint = channel_override or (qs.get("channel", [""])[0])
     tokens = normalize_tokens(channel_hint)
 
-    cache_key = f"{'rectv' if is_rectv_scheme else 'url'}||{target_url}||{norm_tr(channel_hint)}"
+    slot_tag = target_slot if target_slot in {"1", "2"} else ""
+    cache_key = f"{'rectv' if is_rectv_scheme else 'url'}||{target_url}||{norm_tr(channel_hint)}||{slot_tag}"
     now_dt = now_tr()
     now_ts = now_dt.timestamp()
 
@@ -606,14 +631,18 @@ def redirect_channel():
 
     if is_rectv_scheme:
         hint = target_url.split(":", 1)[-1].lstrip("/") or channel_hint
-        rec_url = resolve_rectv_channel_cached(hint)
-        if not rec_url:
+        urls = _find_rectv_urls_cached(hint)
+        if not urls:
             return jsonify({"error": "RecTV kanal cache'inde bulunamadı", "hint": hint}), 404
+
+        idx = 0 if target_slot != "2" else min(1, len(urls) - 1)
+        rec_url = urls[idx]
         exp_ts = extract_expires_ts(rec_url) or (_RECTV_EXPIRES_TS if _RECTV_EXPIRES_TS > now_ts else next_0300_ts(now_dt))
         set_url_cache(cache_key, rec_url, exp_ts)
         if debug:
             return jsonify({
                 "source": "rectv_scheme_cache",
+                "target": target_slot or "default",
                 "selected": rec_url,
                 "expires_at_tr": datetime.fromtimestamp(exp_ts, TR_TZ).isoformat(),
             })
