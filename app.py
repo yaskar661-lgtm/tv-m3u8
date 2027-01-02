@@ -92,12 +92,23 @@ _RECTV_EXPIRES_TS: float = 0.0
 _LAST_SYNC_BASE: str | None = None
 _LAST_EXPORTED: int = 0
 
-def _is_direct_video_stream(url: str, response_headers) -> bool:
-    ctype = (response_headers.get("Content-Type") or "").lower()
-    if ctype.startswith("video/") or "application/octet-stream" in ctype or "video/mp4" in ctype or "video/x-m4v" in ctype:
-        return True
-    path = (urlparse(url).path or "").lower()
-    return bool(VIDEO_EXT_RE.search(url) or VIDEO_EXT_RE.search(path))
+def _is_direct_video_stream(url: str, response_headers=None) -> bool:
+    if not url:
+        return False
+    if response_headers:
+        ctype = (response_headers.get("Content-Type") or "").lower()
+        # application/octet-stream dahil edilmez; m3u8 manifestleri erken kesilmesin
+        if ctype.startswith("video/") or "video/mp4" in ctype or "video/x-m4v" in ctype:
+            return True
+    parsed = urlparse(url)
+    path = (parsed.path or "").lower()
+    return bool(
+        path.endswith(".m4v")
+        or M4V_OR_VIDEO_RE.search(path)
+        or M4V_OR_VIDEO_RE.search(url)
+    )
+
+
 
 def _public_origin() -> str:
     host = (request.headers.get("X-Forwarded-Host") or request.host or "").split(",")[0].strip()
@@ -108,6 +119,8 @@ def _public_origin() -> str:
 
 
 def _wrap_noproxy_getcontent(target_url: str) -> str:
+    if "/noproxy-getcontent.m3u8?url=" in target_url or "/noproxy-getcontent-m3u8" in target_url:
+        return target_url
     return f"{_public_origin()}/noproxy-getcontent.m3u8?url={quote(target_url, safe='')}"
     
 def now_tr() -> datetime:
@@ -1207,21 +1220,26 @@ def noproxy_getcontent_m3u8():
     resp_headers = r.headers
     resp_status = r.status_code
 
-    try:
-        if _is_direct_video_stream(base_url, resp_headers) or _is_direct_video_stream(raw_url, resp_headers):
-            body = (
-                "#EXTM3U\n"
-                "#EXT-X-VERSION:3\n"
-                "#EXT-X-STREAM-INF:BANDWIDTH=6000000\n"
-                f"{base_url}\n"
-            )
-            return app.response_class(
-                response=body,
-                status=200,
-                mimetype="application/vnd.apple.mpegurl",
-                headers=m3u8_headers,
-            )
+    # Video ise chunk okumadan kapat ve dogrudan application/vnd.apple.mpegurl M3U8 don
+    if resp_status in (200, 206) and (
+        _is_direct_video_stream(base_url, resp_headers)
+        or _is_direct_video_stream(raw_url, resp_headers)
+    ):
+        r.close()
+        body = (
+            "#EXTM3U\n"
+            "#EXT-X-VERSION:3\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=6000000\n"
+            f"{base_url}\n"
+        )
+        return app.response_class(
+            response=body,
+            status=200,
+            mimetype="application/vnd.apple.mpegurl",
+            headers=m3u8_headers,
+        )
 
+    try:
         raw_chunks = bytearray()
         for part in r.iter_content(chunk_size=65536):
             if not part:
@@ -1262,12 +1280,17 @@ def noproxy_getcontent_m3u8():
                 def _repl_uri(m):
                     q = m.group(1)
                     joined_uri = urljoin(base_url, m.group(2).strip())
+                    if _is_direct_video_stream(joined_uri):
+                        return f"URI={q}{joined_uri}{q}"
                     return f"URI={q}{_wrap_noproxy_getcontent(joined_uri)}{q}"
 
                 out_lines.append(re.sub(r'URI=(["\'])([^"\']+)\1', _repl_uri, s))
             else:
                 joined_url = urljoin(base_url, s)
-                out_lines.append(_wrap_noproxy_getcontent(joined_url))
+                if _is_direct_video_stream(joined_url):
+                    out_lines.append(joined_url)
+                else:
+                    out_lines.append(_wrap_noproxy_getcontent(joined_url))
         body = "\n".join(out_lines).strip() + "\n"
         status_code = 200 if resp_status == 200 else resp_status
     else:
@@ -1285,6 +1308,7 @@ def noproxy_getcontent_m3u8():
         mimetype="application/vnd.apple.mpegurl",
         headers=m3u8_headers,
     )
+
 
 ensure_background_updater()
 
