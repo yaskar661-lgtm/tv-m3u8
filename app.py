@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
 from zoneinfo import ZoneInfo
-
+from urllib.parse import quote
 import requests
 import urllib3
 from bs4 import BeautifulSoup
@@ -83,6 +83,17 @@ _LAST_SYNC_BASE: str | None = None
 _LAST_EXPORTED: int = 0
 
 
+def _public_origin() -> str:
+    host = (request.headers.get("X-Forwarded-Host") or request.host or "").split(",")[0].strip()
+    proto = (request.headers.get("X-Forwarded-Proto") or request.scheme or "http").split(",")[0].strip()
+    if not host:
+        host = "localhost:5000"
+    return f"{proto}://{host}"
+
+
+def _wrap_noproxy_getcontent(target_url: str) -> str:
+    return f"{_public_origin()}/noproxy-getcontent.m3u8?url={quote(target_url, safe='')}"
+    
 def now_tr() -> datetime:
     return datetime.now(TR_TZ)
 
