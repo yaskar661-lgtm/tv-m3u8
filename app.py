@@ -22,6 +22,9 @@ TR_TZ = ZoneInfo("Europe/Istanbul")
 
 app = Flask(__name__)
 
+# İstemciye ham (encode'suz) url= biçimi üretmek istersen True yap; standart HLS/oynatıcı için False bırak.
+RAW_SEGMENT_WRAP = os.environ.get("RAW_SEGMENT_WRAP", "0").strip().lower() in {"1", "true", "yes"}
+
 MEDIA_EXT_RE = re.compile(
     r"\.(?:ts|mp4|mkv|m4v|m4i|m4s|webm|avi|mov|flv|m2ts|mts|mp3|aac|m4a|ogg|wav)(?:$|[?#&])",
     re.IGNORECASE,
@@ -97,32 +100,41 @@ def _public_origin() -> str:
     return f"{proto}://{host}"
 
 
-def _wrap_noproxy_getcontent(target_url: str) -> str:
-    if "/noproxy-getcontent.m3u8?url=" in target_url or "/noproxy-getcontent-m3u8" in target_url:
-        return target_url
-    return f"{_public_origin()}/noproxy-getcontent.m3u8?url={quote(target_url, safe='')}"
-
-
-def _normalize_query_url(url: str) -> str:
+def _clean_ercdn_query(url: str) -> str:
     fixed = re.sub(r"([?&][^?]+)\?", r"\1&", url).rstrip("?&")
     parts = urlsplit(fixed)
     if not parts.query:
         return fixed
-    seen: set[str] = set()
-    deduped: list[tuple[str, str]] = []
+
+    last_values: dict[str, str] = {}
+    order: list[str] = []
     for k, v in parse_qsl(parts.query, keep_blank_values=True):
-        if k in seen:
-            continue
-        seen.add(k)
-        deduped.append((k, v))
-    query = urlencode(deduped, safe=":/")
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
+        if k not in last_values:
+            order.append(k)
+        last_values[k] = v
+
+    clean_qs = urlencode([(k, last_values[k]) for k in order], safe=":/")
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, clean_qs, parts.fragment))
+
+
+def _wrap_segment_url(segment_url: str, raw_wrap: bool | None = None) -> str:
+    cleaned = _clean_ercdn_query(segment_url)
+    if "/noproxy-getcontent.m3u8?url=" in cleaned or "/noproxy-getcontent-m3u8" in cleaned:
+        return cleaned
+    use_raw = RAW_SEGMENT_WRAP if raw_wrap is None else raw_wrap
+    if use_raw:
+        return f"{_public_origin()}/noproxy-getcontent.m3u8?url={cleaned}"
+    return f"{_public_origin()}/noproxy-getcontent.m3u8?url={quote(cleaned, safe='')}"
+
+
+def _wrap_noproxy_getcontent(target_url: str) -> str:
+    return _wrap_segment_url(target_url, raw_wrap=False)
 
 
 def _extract_full_url_param() -> str:
     qs_bytes = request.query_string or b""
     qs = qs_bytes.decode("latin-1", errors="replace")
-    m = re.search(r"(?:^|&)url=([^#]*)", qs)
+    m = re.search(r"(?:^|&)url=(.+)$", qs)
     if m:
         val = m.group(1)
         if "%" in val:
@@ -1038,7 +1050,7 @@ def dsmart_route(tvg_id: str):
             raw_uri = m.group(2).strip()
             joined = clean_url(urljoin(base_url, raw_uri))
             if wrap:
-                joined = _wrap_noproxy_getcontent(joined)
+                joined = _wrap_segment_url(joined)
             return f"URI={q}{joined}{q}"
 
         return re.sub(r'URI=(["\'])([^"\']+)\1', _repl, line)
@@ -1061,7 +1073,7 @@ def dsmart_route(tvg_id: str):
                         j += 1
                     if j < len(lines):
                         variant_url = clean_url(urljoin(master_url, lines[j].strip()))
-                        out.append(_wrap_noproxy_getcontent(variant_url))
+                        out.append(_wrap_segment_url(variant_url))
                         i = j + 1
                         continue
                 elif line.startswith("#"):
@@ -1075,7 +1087,7 @@ def dsmart_route(tvg_id: str):
             "#EXTM3U\n"
             "#EXT-X-VERSION:3\n"
             "#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080\n"
-            f"{_wrap_noproxy_getcontent(master_url)}\n"
+            f"{_wrap_segment_url(master_url)}\n"
         )
 
     def m3u8_response(body: str):
@@ -1206,7 +1218,7 @@ def noproxy_getcontent_m3u8():
     if not raw_url or not raw_url.startswith(("http://", "https://")):
         return jsonify({"error": "gecerli url parametresi gerekli"}), 400
 
-    req_url = _normalize_query_url(raw_url)
+    req_url = _clean_ercdn_query(raw_url)
     parsed = urlparse(req_url)
     referer = f"{parsed.scheme}://{parsed.netloc}/" if parsed.scheme and parsed.netloc else ""
     hdrs = {**HEADERS, "Referer": referer}
@@ -1231,7 +1243,7 @@ def noproxy_getcontent_m3u8():
     except requests.RequestException as exc:
         return jsonify({"error": "kaynak manifest alinamadi", "detail": str(exc)}), 502
 
-    base_url = r.url or req_url
+    base_url = _clean_ercdn_query(r.url or req_url)
     resp_headers = r.headers
     resp_status = r.status_code
 
@@ -1262,7 +1274,7 @@ def noproxy_getcontent_m3u8():
             "#EXTM3U\n"
             "#EXT-X-VERSION:3\n"
             "#EXT-X-STREAM-INF:BANDWIDTH=6000000\n"
-            f"{_wrap_noproxy_getcontent(base_url)}\n"
+            f"{_wrap_segment_url(base_url)}\n"
         )
         return app.response_class(
             response=body,
@@ -1283,13 +1295,13 @@ def noproxy_getcontent_m3u8():
             if s.startswith("#"):
                 def _repl_uri(m):
                     q = m.group(1)
-                    joined_uri = clean_url(urljoin(base_url, m.group(2).strip()))
-                    return f"URI={q}{_wrap_noproxy_getcontent(joined_uri)}{q}"
+                    joined_uri = _clean_ercdn_query(urljoin(base_url, clean_url(m.group(2).strip())))
+                    return f"URI={q}{_wrap_segment_url(joined_uri)}{q}"
 
                 out_lines.append(re.sub(r'URI=(["\'])([^"\']+)\1', _repl_uri, s))
             else:
-                joined_url = clean_url(urljoin(base_url, s))
-                out_lines.append(_wrap_noproxy_getcontent(joined_url))
+                joined_url = _clean_ercdn_query(urljoin(base_url, clean_url(s)))
+                out_lines.append(_wrap_segment_url(joined_url))
         body = "\n".join(out_lines).strip() + "\n"
         status_code = 200 if resp_status == 200 else resp_status
     elif _is_octet_stream(resp_headers) or _is_media_format(base_url, resp_headers, allow_octet_stream=True):
@@ -1305,7 +1317,7 @@ def noproxy_getcontent_m3u8():
             "#EXTM3U\n"
             "#EXT-X-VERSION:3\n"
             "#EXT-X-STREAM-INF:BANDWIDTH=6000000\n"
-            f"{_wrap_noproxy_getcontent(base_url)}\n"
+            f"{_wrap_segment_url(base_url)}\n"
         )
         status_code = 200
 
