@@ -823,6 +823,7 @@ def dsmart_route(tvg_id: str):
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     tvg_id_pattern = re.compile(r'tvg-id=["\']?([^"\'\s,]+)["\']?', re.IGNORECASE)
+    tvg_name_pattern = re.compile(r'tvg-name=["\']?([^"\']+)["\']?', re.IGNORECASE)
     cfg = {
         "playlist_urls": [
             "https://tv-m3u8.onrender.com/playlist?url=http://87.121.104.29:1071/patronyt.m3u",
@@ -837,19 +838,43 @@ def dsmart_route(tvg_id: str):
         "probe_timeout": 4.5,
     }
 
+    def next_stream_line(lines: list[str], start_idx: int) -> str | None:
+        for j in range(start_idx + 1, len(lines)):
+            next_line = lines[j].strip()
+            if next_line and not next_line.startswith("#"):
+                return next_line
+        return None
+
     def find_stream_url_by_tvg_id(m3u_content: str, target_tvg_id: str) -> str | None:
-        """M3U içinde tvg-id satırını bulur ve sonraki ilk yayın URL'sini döndürür."""
+        """M3U içinde tvg-id (veya fallback olarak tvg-name/başlık) satırını bulup ilk yayın URL'sini döndürür."""
         lines = m3u_content.splitlines()
         target = target_tvg_id.strip().lower()
+        target_compact = re.sub(r"[^a-z0-9]+", "", norm_tr(target_tvg_id))
 
+        # 1) Birebir tvg-id eşleşmesi
         for i, line in enumerate(lines):
             if line.startswith("#EXTINF"):
                 match = tvg_id_pattern.search(line)
                 if match and match.group(1).strip().lower() == target:
-                    for j in range(i + 1, len(lines)):
-                        next_line = lines[j].strip()
-                        if next_line and not next_line.startswith("#"):
-                            return next_line
+                    u = next_stream_line(lines, i)
+                    if u:
+                        return u
+
+        # 2) Esnek eşleşme: tvg-id / tvg-name / satır metni içinde kompakt eşleşme
+        for i, line in enumerate(lines):
+            if not line.startswith("#EXTINF"):
+                continue
+            m_id = tvg_id_pattern.search(line)
+            m_name = tvg_name_pattern.search(line)
+            haystack_raw = " ".join(
+                filter(None, [m_id.group(1) if m_id else "", m_name.group(1) if m_name else "", line])
+            )
+            haystack_compact = re.sub(r"[^a-z0-9]+", "", norm_tr(haystack_raw))
+            if target_compact and target_compact in haystack_compact:
+                u = next_stream_line(lines, i)
+                if u:
+                    return u
+
         return None
 
     def join_base(base: str, url_or_path: str) -> str:
@@ -999,11 +1024,13 @@ def dsmart_route(tvg_id: str):
 
     # 1) M3U kaynağından tvg-id ile ilk yayın URL'sini bul
     initial_url: str | None = None
+    last_content = ""
     sources = [playlist_override] if playlist_override else cfg["playlist_urls"]
     for src_url in sources:
         try:
             p = urlparse(src_url)
             content = fetch_html(src_url, referer=f"{p.scheme}://{p.netloc}/")
+            last_content = content
         except requests.RequestException:
             continue
 
@@ -1014,14 +1041,22 @@ def dsmart_route(tvg_id: str):
 
         for m in M3U8_RE.findall(content):
             u = clean_url(m)
-            if any(tok in u.lower() for tok in cfg["allowed_tokens"]):
+            if clean_tvg.lower() in u.lower() and any(tok in u.lower() for tok in cfg["allowed_tokens"]):
                 initial_url = u
                 break
         if initial_url:
             break
 
     if not initial_url:
-        return jsonify({"error": "M3U içinde tvg-id yayın URL'si bulunamadı", "tvg_id": clean_tvg}), 404
+        sample_extinf = [
+            ln.strip() for ln in last_content.splitlines() if ln.strip().startswith("#EXTINF")
+        ][:5]
+        return jsonify({
+            "error": "M3U içinde tvg-id yayın URL'si bulunamadı",
+            "tvg_id": clean_tvg,
+            "content_len": len(last_content),
+            "sample_extinf": sample_extinf,
+        }), 404
 
     if not any(tok in initial_url.lower() for tok in cfg["allowed_tokens"]):
         return jsonify({
@@ -1076,6 +1111,7 @@ def dsmart_route(tvg_id: str):
             "preview": m3u8_body[:500],
         })
     return m3u8_response(m3u8_body)
+
 
 ensure_background_updater()
 
