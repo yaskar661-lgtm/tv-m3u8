@@ -5,11 +5,12 @@ import os
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from typing import Any
-from urllib.parse import parse_qs, unquote, urljoin, urlparse
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
 from zoneinfo import ZoneInfo
-from urllib.parse import quote
+
 import requests
 import urllib3
 from bs4 import BeautifulSoup
@@ -23,11 +24,6 @@ app = Flask(__name__)
 
 MEDIA_EXT_RE = re.compile(
     r"\.(?:ts|mp4|mkv|m4v|m4i|m4s|webm|avi|mov|flv|m2ts|mts|mp3|aac|m4a|ogg|wav)(?:$|[?#&])",
-    re.IGNORECASE,
-)
-M4V_URL_RE = re.compile(r"\.m4v(?=$|[?#&])", re.IGNORECASE)
-VIDEO_URL_RE = re.compile(
-    r"\.(?:m4v|mp4|ts|m4s|m4i|webm|mkv|avi|mov|flv|m2ts|mts|aac|m4a)(?:$|[?#&])",
     re.IGNORECASE,
 )
 
@@ -63,9 +59,9 @@ RECTV_CFG = {
     "f5": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "max_pages": 15,
     "output_dir": "rec",
-    "refresh_hour": 3,           # Fallback: Türkiye saati 03:00
+    "refresh_hour": 3,
     "refresh_minute": 0,
-    "url_cache_ttl_sec": 1800,   # rectv:// yoksa 30 dakika
+    "url_cache_ttl_sec": 1800,
     "probe_channel": "SÖZCÜ_TV",
     "retry_empty_sec": 45.0,
     "retry_err_sec": 300.0,
@@ -85,58 +81,12 @@ _LOCK = threading.Lock()
 _START_LOCK = threading.Lock()
 _WAKE_EVENT = threading.Event()
 _STARTED = False
-_URL_CACHE: dict[str, tuple[float, str]] = {}
+_URL_CACHE: dict[str, tuple[Any, ...]] = {}
 _STREAM_MAP: dict[str, list[str]] = {}
 _NEXT_REFRESH_AT: datetime | None = None
 _RECTV_EXPIRES_TS: float = 0.0
 _LAST_SYNC_BASE: str | None = None
 _LAST_EXPORTED: int = 0
-
-def _is_media_format(url: str, response_headers=None) -> bool:
-    if url:
-        parsed = urlparse(url)
-        path = (parsed.path or "").lower()
-        if MEDIA_EXT_RE.search(url) or MEDIA_EXT_RE.search(path):
-            return True
-    if response_headers:
-        ctype = (response_headers.get("Content-Type") or "").lower()
-        if ctype.startswith(("video/", "audio/")):
-            return True
-    return False
-    
-def _has_m4v_url(url: str) -> bool:
-    if not url:
-        return False
-    return bool(M4V_URL_RE.search(url) or M4V_URL_RE.search(urlparse(url).path or ""))
-
-
-def _is_direct_video_stream(url: str, response_headers=None) -> bool:
-    if not url:
-        return False
-    if _has_m4v_url(url):
-        return True
-    if response_headers:
-        ctype = (response_headers.get("Content-Type") or "").lower()
-        if ctype.startswith("video/") or "video/mp4" in ctype or "video/x-m4v" in ctype:
-            return True
-    return bool(VIDEO_URL_RE.search(url) or VIDEO_URL_RE.search(urlparse(url).path or ""))
-
-
-def _extract_full_url_param() -> str:
-    """Ham query string'den url= sonrasindaki tum & parametrelerini (st, e, userid vb.) korur."""
-    qs_bytes = request.query_string or b""
-    qs = qs_bytes.decode("latin-1", errors="replace")
-    m = re.search(r"(?:^|&)url=([^#]*)", qs)
-    if m:
-        val = m.group(1)
-        # %26 / %3D gibi encode'luysa cozer; ham & varsa oldugu gibi korur
-        if "%" in val:
-            from urllib.parse import unquote
-            val = unquote(val)
-        return val.strip()
-    return (request.args.get("url") or "").strip()
-
-
 
 
 def _public_origin() -> str:
@@ -151,7 +101,55 @@ def _wrap_noproxy_getcontent(target_url: str) -> str:
     if "/noproxy-getcontent.m3u8?url=" in target_url or "/noproxy-getcontent-m3u8" in target_url:
         return target_url
     return f"{_public_origin()}/noproxy-getcontent.m3u8?url={quote(target_url, safe='')}"
-    
+
+
+def _normalize_query_url(url: str) -> str:
+    fixed = re.sub(r"([?&][^?]+)\?", r"\1&", url)
+    return fixed.rstrip("?&")
+
+
+def _extract_full_url_param() -> str:
+    qs_bytes = request.query_string or b""
+    qs = qs_bytes.decode("latin-1", errors="replace")
+    m = re.search(r"(?:^|&)url=([^#]*)", qs)
+    if m:
+        val = m.group(1)
+        if "%" in val:
+            val = unquote(val)
+        return val.strip()
+    return (request.args.get("url") or "").strip()
+
+
+def _is_html_response(response_headers, sample_bytes: bytes) -> bool:
+    ctype = (response_headers.get("Content-Type") or "").lower() if response_headers else ""
+    if "text/html" in ctype or "application/xhtml+xml" in ctype:
+        return True
+    head = (sample_bytes or b"").lstrip().lower()
+    return head.startswith((b"<!doctype html", b"<html", b"<head", b"<body"))
+
+
+def _is_octet_stream(response_headers) -> bool:
+    if not response_headers:
+        return False
+    ctype = (response_headers.get("Content-Type") or "").lower()
+    return "application/octet-stream" in ctype
+
+
+def _is_media_format(url: str, response_headers=None, allow_octet_stream: bool = True) -> bool:
+    if url:
+        parsed = urlparse(url)
+        path = (parsed.path or "").lower()
+        if MEDIA_EXT_RE.search(url) or MEDIA_EXT_RE.search(path):
+            return True
+    if response_headers:
+        ctype = (response_headers.get("Content-Type") or "").lower()
+        if ctype.startswith(("video/", "audio/")):
+            return True
+        if allow_octet_stream and "application/octet-stream" in ctype:
+            return True
+    return False
+
+
 def now_tr() -> datetime:
     return datetime.now(TR_TZ)
 
@@ -285,7 +283,6 @@ def set_url_cache(cache_key: str, m3u8_url: str, expires_at: float) -> float:
     return expires_at
 
 
-# --- RecTV imzalı API & cache yardımcıları ---
 def _hmac_sha256_hex(key_str: str, msg: str) -> str:
     return hmac.new(key_str.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()
 
@@ -537,7 +534,6 @@ def sync_rectv_channels(force: bool = False) -> tuple[str, int]:
 
 
 def _find_rectv_urls_cached(hint: str) -> list[str] | None:
-    """Lazy-load yapmadan yalnızca bellek/diskteki RecTV cache'inden aday listesini döndürür."""
     if not _STREAM_MAP:
         disk = _load_stream_map_from_disk()
         if disk:
@@ -560,11 +556,6 @@ def _find_rectv_urls_cached(hint: str) -> list[str] | None:
     return None
 
 
-def resolve_rectv_channel_cached(hint: str) -> str | None:
-    urls = _find_rectv_urls_cached(hint)
-    return urls[0] if urls else None
-
-
 def is_rectv_url(url: str) -> bool:
     if has_rectv_scheme(url):
         return True
@@ -573,7 +564,6 @@ def is_rectv_url(url: str) -> bool:
 
 
 def _background_rectv_loop() -> None:
-    """Manuel /rectv/refresh beklemeden açılışta ve expires zamanına göre otomatik günceller."""
     global _RECTV_EXPIRES_TS, _NEXT_REFRESH_AT
     disk_map = _load_stream_map_from_disk()
     if disk_map and not _STREAM_MAP:
@@ -727,7 +717,6 @@ def redirect_channel():
                 return redirect(chosen, code=302)
         return jsonify({"error": f"İçerik alınamadı: {e}"}), 502
 
-    # M3U8 adaylarını re.findall ile topla (src bonusunu da koruyarak sırala)
     src_set = set(extract_src_m3u8(html, target_url))
     m3u8_candidates = list(dict.fromkeys(clean_url(m) for m in M3U8_RE.findall(html)))
 
@@ -794,7 +783,6 @@ def redirect_channel():
             })
         return redirect(chosen, code=302)
 
-    # Fallback: RecTV cache
     raw_urls = _find_rectv_urls_cached(channel_hint or target_url)
     if raw_urls:
         urls = list(dict.fromkeys(u.strip() for u in raw_urls if u and u.strip()))
@@ -887,15 +875,11 @@ def status_info():
     })
 
 
-
 @app.route("/dsmart/<tvg_id>", methods=["GET", "HEAD"])
 def dsmart_route(tvg_id: str):
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-
     tvg_id_pattern = re.compile(r'tvg-id=["\']?([^"\'\s,]+)["\']?', re.IGNORECASE)
     tvg_name_pattern = re.compile(r'tvg-name=["\']?([^"\']+)["\']?', re.IGNORECASE)
     cfg = {
-        # Once dogrudan patronyt.m3u; Render sadece yedek
         "playlist_urls": [
             "http://87.121.104.29:1071/patronyt.m3u",
             "https://tv-m3u8.onrender.com/playlist?url=http://87.121.104.29:1071/patronyt.m3u",
@@ -984,18 +968,15 @@ def dsmart_route(tvg_id: str):
         query = f"?{p.query}" if p.query else ""
         candidates: list[str] = []
 
-        # Zaten master ise once kendisi
         if "master" in parts[-1].lower():
             candidates.append(url)
 
-        # Son segment 1080p/chunklist/media ise ust dizinde master.m3u8 dene
         for depth in (1, 2):
             if len(parts) > depth:
                 prefix = "/".join(parts[:-depth])
                 for name in ("master.m3u8", "playlist.m3u8", "index.m3u8"):
                     candidates.append(f"{p.scheme}://{p.netloc}/{prefix}/{name}{query}")
 
-        # nowtv1080p_2_... gibi isimlerde kalite ekini temizleyip master.m3u8 dene
         last = parts[-1]
         cleaned = re.sub(r"(?:_|-)?(?:2160p|1080p|720p|480p|360p|chunklist|media).*$", "", last, flags=re.I)
         if cleaned and len(parts) > 1:
@@ -1065,7 +1046,6 @@ def dsmart_route(tvg_id: str):
                     while j < len(lines) and (not lines[j].strip() or lines[j].strip().startswith("#")):
                         tag_line = lines[j].strip()
                         if tag_line.startswith("#"):
-                            # STREAM-INF ile variant arasına dusen etiketlerde de URI varsa birlestir/sar
                             out.append(_rewrite_uri_attr(tag_line, master_url, wrap=True))
                         j += 1
                     if j < len(lines):
@@ -1074,7 +1054,6 @@ def dsmart_route(tvg_id: str):
                         i = j + 1
                         continue
                 elif line.startswith("#"):
-                    # #EXT-X-MEDIA (Turkce ses URI="nowtv1080p_1.m3u8?...") vb. satirlar
                     out.append(_rewrite_uri_attr(line, master_url, wrap=True))
                 else:
                     out.append(line)
@@ -1087,7 +1066,6 @@ def dsmart_route(tvg_id: str):
             "#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080\n"
             f"{_wrap_noproxy_getcontent(master_url)}\n"
         )
-
 
     def m3u8_response(body: str):
         return app.response_class(
@@ -1134,7 +1112,6 @@ def dsmart_route(tvg_id: str):
                     })
                 return m3u8_response(body)
 
-    # 1) Once patronyt.m3u, basarisizsa Render fallback
     initial_url: str | None = None
     last_content = ""
     used_playlist = ""
@@ -1166,7 +1143,6 @@ def dsmart_route(tvg_id: str):
             "content_len": len(last_content),
         }), 404
 
-    # 2) Redirect coz ve master adaylarini paralel tara
     resolved_url, manifest_text = resolve_redirect_url(initial_url)
     if not any(tok in resolved_url.lower() for tok in cfg["allowed_tokens"]) and not any(
         tok in initial_url.lower() for tok in cfg["allowed_tokens"]
@@ -1191,7 +1167,6 @@ def dsmart_route(tvg_id: str):
         master_url, master_manifest = matched
         source = "master_manifest"
     else:
-        # Sunucu master.m3u8 vermiyorsa mevcut resolved_url ile sarmala
         master_url, master_manifest = resolved_url, manifest_text
         source = "fallback_variant"
 
@@ -1213,7 +1188,6 @@ def dsmart_route(tvg_id: str):
     return m3u8_response(body)
 
 
-
 @app.route("/noproxy-getcontent.m3u8", methods=["GET", "HEAD"])
 @app.route("/noproxy-getcontent-m3u8", methods=["GET", "HEAD"])
 def noproxy_getcontent_m3u8():
@@ -1221,7 +1195,8 @@ def noproxy_getcontent_m3u8():
     if not raw_url or not raw_url.startswith(("http://", "https://")):
         return jsonify({"error": "gecerli url parametresi gerekli"}), 400
 
-    parsed = urlparse(raw_url)
+    req_url = _normalize_query_url(raw_url)
+    parsed = urlparse(req_url)
     referer = f"{parsed.scheme}://{parsed.netloc}/" if parsed.scheme and parsed.netloc else ""
     hdrs = {**HEADERS, "Referer": referer}
     if referer:
@@ -1234,13 +1209,58 @@ def noproxy_getcontent_m3u8():
     }
 
     try:
-        r = requests.get(raw_url, headers=hdrs, timeout=6, verify=False, allow_redirects=True)
+        r = requests.get(
+            req_url,
+            headers=hdrs,
+            timeout=6,
+            verify=False,
+            allow_redirects=True,
+            stream=True,
+        )
     except requests.RequestException as exc:
         return jsonify({"error": "kaynak manifest alinamadi", "detail": str(exc)}), 502
 
-    base_url = r.url or raw_url
-    text = r.text or ""
-    status_code = 200 if r.status_code == 200 else r.status_code
+    base_url = r.url or req_url
+    resp_headers = r.headers
+    resp_status = r.status_code
+
+    try:
+        raw_chunks = bytearray()
+        for part in r.iter_content(chunk_size=65536):
+            if not part:
+                continue
+            raw_chunks.extend(part)
+            if len(raw_chunks) > 2_000_000:
+                break
+
+        sample = bytes(raw_chunks[:256])
+        if _is_html_response(resp_headers, sample):
+            return jsonify({
+                "error": "kaynak html sayfa dondurdu",
+                "status": resp_status,
+                "url": base_url,
+            }), 502
+
+        encoding = r.encoding or "utf-8"
+        try:
+            text = raw_chunks.decode(encoding, errors="replace")
+        except LookupError:
+            text = raw_chunks.decode("utf-8", errors="replace")
+    except Exception as exc:
+        body = (
+            "#EXTM3U\n"
+            "#EXT-X-VERSION:3\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=6000000\n"
+            f"{_wrap_noproxy_getcontent(base_url)}\n"
+        )
+        return app.response_class(
+            response=body,
+            status=200,
+            mimetype="application/vnd.apple.mpegurl",
+            headers={**m3u8_headers, "X-Fallback-Reason": type(exc).__name__},
+        )
+    finally:
+        r.close()
 
     if "#EXTM3U" in text:
         out_lines: list[str] = []
@@ -1260,8 +1280,8 @@ def noproxy_getcontent_m3u8():
                 joined_url = clean_url(urljoin(base_url, s))
                 out_lines.append(_wrap_noproxy_getcontent(joined_url))
         body = "\n".join(out_lines).strip() + "\n"
-    elif _is_media_format(base_url, r.headers) or _is_media_format(raw_url, r.headers):
-        # .ts, .mp4, .mkv, .m4v, .m4i, .mp3 veya video/* / audio/* ise sarmalama
+        status_code = 200 if resp_status == 200 else resp_status
+    elif _is_octet_stream(resp_headers) or _is_media_format(base_url, resp_headers, allow_octet_stream=True):
         body = (
             "#EXTM3U\n"
             "#EXT-X-VERSION:3\n"
@@ -1270,7 +1290,6 @@ def noproxy_getcontent_m3u8():
         )
         status_code = 200
     else:
-        # #EXTM3U yok ve bilinen video/ses formati da degilse: sarmali body
         body = (
             "#EXTM3U\n"
             "#EXT-X-VERSION:3\n"
@@ -1285,6 +1304,7 @@ def noproxy_getcontent_m3u8():
         mimetype="application/vnd.apple.mpegurl",
         headers=m3u8_headers,
     )
+
 
 ensure_background_updater()
 
