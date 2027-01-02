@@ -123,6 +123,14 @@ def has_rectv_scheme(url: str) -> bool:
     return url.strip().lower().startswith(("rectv://", "rectv:"))
 
 
+def pick_by_target(urls: list[str], target_slot: str) -> str:
+    if not urls:
+        raise ValueError("urls boş olamaz")
+    if target_slot == "2":
+        return urls[min(1, len(urls) - 1)]
+    return urls[0]
+
+
 def get_output_dir() -> str:
     base_dir = os.path.dirname(os.path.abspath(__file__))
     out_dir = os.path.join(base_dir, RECTV_CFG["output_dir"])
@@ -459,7 +467,7 @@ def sync_rectv_channels(force: bool = False) -> tuple[str, int]:
 
         probe_key = sanitize_filename(RECTV_CFG["probe_channel"])
         if probe_key in new_map:
-            _URL_CACHE[f"rectv||rectv://{RECTV_CFG['probe_channel']}||"] = (exp_ts, new_map[probe_key][0])
+            _URL_CACHE[f"rectv||rectv://{RECTV_CFG['probe_channel']}||||"] = (exp_ts, new_map[probe_key][0])
 
         return active_base, exported
 
@@ -562,8 +570,7 @@ def rec_index():
         if not urls:
             abort(404)
 
-        idx = 0 if target_raw == "1" else min(1, len(urls) - 1)
-        return redirect(urls[idx], code=302)
+        return redirect(pick_by_target(urls, target_raw), code=302)
 
     items = {k: f"/rec/{k}.m3u8" for k in sorted(_STREAM_MAP.keys())}
     return jsonify({
@@ -603,6 +610,7 @@ def redirect_channel():
     if not target_url:
         return jsonify({"error": "url parametresi gerekli"}), 400
 
+    slot_tag = target_slot if target_slot in {"1", "2"} else ""
     is_rectv_scheme = has_rectv_scheme(target_url)
     use_expires_ttl = is_rectv_scheme or is_rectv_url(target_url)
 
@@ -611,7 +619,6 @@ def redirect_channel():
     channel_hint = channel_override or (qs.get("channel", [""])[0])
     tokens = normalize_tokens(channel_hint)
 
-    slot_tag = target_slot if target_slot in {"1", "2"} else ""
     cache_key = f"{'rectv' if is_rectv_scheme else 'url'}||{target_url}||{norm_tr(channel_hint)}||{slot_tag}"
     now_dt = now_tr()
     now_ts = now_dt.timestamp()
@@ -623,6 +630,7 @@ def redirect_channel():
                 if debug:
                     return jsonify({
                         "source": "cache_expires" if use_expires_ttl else "cache_30m",
+                        "target": slot_tag or "default",
                         "selected": cached[1],
                         "expires_at_tr": datetime.fromtimestamp(cached[0], TR_TZ).isoformat(),
                         "ttl_remaining_sec": int(cached[0] - now_ts),
@@ -635,55 +643,39 @@ def redirect_channel():
         if not urls:
             return jsonify({"error": "RecTV kanal cache'inde bulunamadı", "hint": hint}), 404
 
-        idx = 0 if target_slot != "2" else min(1, len(urls) - 1)
-        rec_url = urls[idx]
-        exp_ts = extract_expires_ts(rec_url) or (_RECTV_EXPIRES_TS if _RECTV_EXPIRES_TS > now_ts else next_0300_ts(now_dt))
-        set_url_cache(cache_key, rec_url, exp_ts)
+        chosen = pick_by_target(urls, slot_tag)
+        exp_ts = extract_expires_ts(chosen) or (_RECTV_EXPIRES_TS if _RECTV_EXPIRES_TS > now_ts else next_0300_ts(now_dt))
+        set_url_cache(cache_key, chosen, exp_ts)
         if debug:
             return jsonify({
                 "source": "rectv_scheme_cache",
-                "target": target_slot or "default",
-                "selected": rec_url,
+                "target": slot_tag or "default",
+                "selected": chosen,
                 "expires_at_tr": datetime.fromtimestamp(exp_ts, TR_TZ).isoformat(),
             })
-        return redirect(rec_url, code=302)
+        return redirect(chosen, code=302)
 
     try:
         html = fetch_html(target_url)
     except requests.RequestException as e:
         if is_rectv_url(target_url):
-            rec_url = resolve_rectv_channel_cached(channel_hint or target_url)
-            if rec_url:
-                exp_ts = extract_expires_ts(rec_url) or next_0300_ts(now_dt)
-                set_url_cache(cache_key, rec_url, exp_ts)
-                return redirect(rec_url, code=302)
+            urls = _find_rectv_urls_cached(channel_hint or target_url)
+            if urls:
+                chosen = pick_by_target(urls, slot_tag)
+                exp_ts = extract_expires_ts(chosen) or next_0300_ts(now_dt)
+                set_url_cache(cache_key, chosen, exp_ts)
+                return redirect(chosen, code=302)
         return jsonify({"error": f"İçerik alınamadı: {e}"}), 502
 
-    # 1. Önce src / data-src üzerinden ara
+    # 1. Önce src / data-src adayları (sıralı)
     src_candidates = extract_src_m3u8(html, target_url)
-    if src_candidates:
-        ranked_src = sorted(
-            src_candidates,
-            key=lambda u: score_m3u8(u, tokens, channel_hint, bonus=25),
-            reverse=True,
-        )
-        best = ranked_src[0]
-        exp_ts = (
-            extract_expires_ts(best) or next_0300_ts(now_dt)
-            if use_expires_ttl
-            else now_ts + RECTV_CFG["url_cache_ttl_sec"]
-        )
-        set_url_cache(cache_key, best, exp_ts)
-        if debug:
-            return jsonify({
-                "source": "src",
-                "selected": best,
-                "expires_at_tr": datetime.fromtimestamp(exp_ts, TR_TZ).isoformat(),
-                "candidates": ranked_src,
-            })
-        return redirect(best, code=302)
+    ranked_src = sorted(
+        src_candidates,
+        key=lambda u: score_m3u8(u, tokens, channel_hint, bonus=25),
+        reverse=True,
+    ) if src_candidates else []
 
-    # 2. Bulunamazsa ana M3U8_RE + alt sayfa taraması
+    # 2. Ana M3U8_RE + alt sayfa adayları (sıralı, tekrarları düşerek)
     m3u8_candidates = list(dict.fromkeys(clean_url(m) for m in M3U8_RE.findall(html)))
     soup = BeautifulSoup(html, "html.parser")
     sub_links = []
@@ -725,40 +717,44 @@ def redirect_channel():
         except requests.RequestException:
             continue
 
-    if m3u8_candidates:
-        ranked = sorted(
-            m3u8_candidates,
-            key=lambda u: score_m3u8(u, tokens, channel_hint, bonus=0),
-            reverse=True,
-        )
-        best = ranked[0]
+    ranked_all = sorted(
+        list(dict.fromkeys(ranked_src + m3u8_candidates)),
+        key=lambda u: score_m3u8(u, tokens, channel_hint, bonus=25 if u in ranked_src else 0),
+        reverse=True,
+    )
+
+    if ranked_all:
+        chosen = pick_by_target(ranked_all, slot_tag)
         exp_ts = (
-            extract_expires_ts(best) or next_0300_ts(now_dt)
+            extract_expires_ts(chosen) or next_0300_ts(now_dt)
             if use_expires_ttl
             else now_ts + RECTV_CFG["url_cache_ttl_sec"]
         )
-        set_url_cache(cache_key, best, exp_ts)
+        set_url_cache(cache_key, chosen, exp_ts)
         if debug:
             return jsonify({
-                "source": "regex_fallback",
-                "selected": best,
+                "source": "src+regex",
+                "target": slot_tag or "default",
+                "selected": chosen,
                 "expires_at_tr": datetime.fromtimestamp(exp_ts, TR_TZ).isoformat(),
-                "ranked": ranked,
+                "candidates": ranked_all,
             })
-        return redirect(best, code=302)
+        return redirect(chosen, code=302)
 
-    # 3. Son fallback: lazy-load olmadan RecTV cache'inden eşleştir
-    rec_url = resolve_rectv_channel_cached(channel_hint or target_url)
-    if rec_url:
-        exp_ts = extract_expires_ts(rec_url) or next_0300_ts(now_dt)
-        set_url_cache(cache_key, rec_url, exp_ts)
+    # 3. Son fallback: cache'deki RecTV adayları
+    rec_urls = _find_rectv_urls_cached(channel_hint or target_url)
+    if rec_urls:
+        chosen = pick_by_target(rec_urls, slot_tag)
+        exp_ts = extract_expires_ts(chosen) or next_0300_ts(now_dt)
+        set_url_cache(cache_key, chosen, exp_ts)
         if debug:
             return jsonify({
                 "source": "rectv_fallback",
-                "selected": rec_url,
+                "target": slot_tag or "default",
+                "selected": chosen,
                 "expires_at_tr": datetime.fromtimestamp(exp_ts, TR_TZ).isoformat(),
             })
-        return redirect(rec_url, code=302)
+        return redirect(chosen, code=302)
 
     return jsonify({"error": "M3U8 bulunamadı", "tokens": tokens}), 404
 
